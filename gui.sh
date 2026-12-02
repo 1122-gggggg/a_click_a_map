@@ -8,7 +8,13 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${ACAM_GUI_PYTHON:-/usr/bin/python3}"
 LOG="$HERE/acam_gui/gui.log"
-mkdir -p "$HERE/acam_gui"
+if [ "${1:-}" = "--diagnose" ]; then
+  command -v "$PY" >/dev/null || { echo "找不到 Python：$PY。請安裝 python3 或設定 ACAM_GUI_PYTHON。" >&2; exit 3; }
+  exec "$PY" "$HERE/gui/diagnostics.py"
+fi
+mkdir -p "$HERE/acam_gui" || { echo "無法寫入任務資料夾：$HERE/acam_gui" >&2; exit 3; }
+terminal=0
+[ -t 2 ] && terminal=1
 if [ -f "$LOG" ] && [ "$(stat -c%s "$LOG")" -gt 1048576 ]; then
   mv -f "$LOG" "$LOG.1"
 fi
@@ -20,7 +26,7 @@ fi
 
 fail() { # message; shown in a dialog when started from the desktop (no terminal)
   echo "FATAL: $1" >&2
-  if [ ! -t 2 ] && command -v zenity >/dev/null 2>&1; then
+  if [ "$terminal" -eq 0 ] && command -v zenity >/dev/null 2>&1; then
     zenity --error --no-markup --title="無人機自動建圖巡航系統" \
       --text="$1
 
@@ -30,9 +36,10 @@ $LOG" >/dev/null 2>&1 || true
   exit 3
 }
 
-"$PY" -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" >/dev/null 2>&1 \
-  || fail "找不到 GTK 3 的 Python 綁定。請聯絡工程人員安裝：sudo apt install python3-gi gir1.2-gtk-3.0"
-[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || fail "沒有圖形桌面（DISPLAY 未設定），請在桌面環境中開啟（不要用純文字的遠端連線直接執行）。"
+"$PY" -c "import sys; assert sys.version_info >= (3,10)" || fail "需要 Python 3.10 以上。請執行 ./gui.sh --diagnose。"
+"$PY" -c "import numpy, gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" \
+  || fail "缺少桌面元件。Ubuntu 請安裝 python3-gi gir1.2-gtk-3.0 python3-numpy。"
+[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || fail "無法開啟圖形桌面。請在桌面環境啟動，或執行 ./gui.sh --diagnose。"
 
 cd "$HERE"
 "$PY" "$HERE/gui/app.py" "$@"

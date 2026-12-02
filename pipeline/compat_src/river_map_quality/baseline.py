@@ -7,7 +7,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from river_map_quality.provenance import FileFingerprint, fingerprint_file
@@ -80,7 +80,7 @@ def freeze_baseline(target: Path, sources: Mapping[str, Path]) -> dict[str, obje
 
         manifest: dict[str, object] = {
             "baseline_id": "M0",
-            "created_at_utc": datetime.now(UTC).isoformat(),
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "copy_semantics": "independent byte copy; no symlinks or hardlinks",
             "files": records,
         }

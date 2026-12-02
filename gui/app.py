@@ -13,12 +13,11 @@ Needs the distribution's python3 with PyGObject + GTK 3 (Ubuntu desktop has it: 
 """
 from __future__ import annotations
 
-import struct
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import threading
 import time
 import traceback
-import zlib
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -44,18 +43,20 @@ FINAL = ("done", "failed", "stopped", "interrupted")
 MAP_PICK_PROMPT = "選擇建圖紀錄…"
 TASK_FILTERS = (("all", "所有狀態"), ("active", "執行與排隊"), ("done", "已完成"), ("attention", "需處理"))
 CSS = b"""
-.workspace-heading { padding: 2px 0 4px; }
-.section-title { font-size: 15pt; font-weight: bold; }
-.task-title { font-size: 15pt; font-weight: bold; }
-.section-index {
-  color: @theme_selected_bg_color; font-weight: bold; font-size: 10pt;
-  background-color: alpha(@theme_selected_bg_color, 0.12);
-  border-radius: 5px; padding: 4px 7px;
-}
-.workflow > header tabs tab { padding: 6px 12px; }
-.task-list, .empty-panel { border: 1px solid @borders; border-radius: 6px; }
-.empty-panel { background-color: @theme_base_color; padding: 10px; }
-.empty-title { font-weight: bold; }
+.workbench { background-color: @theme_bg_color; }
+.workbench-header { background-image: none; background-color: #163d43; color: #ffffff; }
+.workbench-header label, .workbench-header image { color: #ffffff; }
+.workbench-header button { background-image: none; background-color: #245158; color: white; border-color: #4c7376; text-shadow: none; box-shadow: none; }
+.workbench-header button:hover { background-color: #32676c; }
+.workspace-heading { padding: 4px 0; }
+.section-title, .task-title { font-size: 15pt; font-weight: bold; }
+.section-icon { color: mix(@theme_fg_color, #228d7d, 0.8); background-color: alpha(#228d7d, 0.14); border-radius: 6px; padding: 7px; }
+.workflow { border-radius: 8px; }
+.workflow > header tabs tab { padding: 7px 12px; }
+.workflow > header tabs tab:checked { font-weight: bold; box-shadow: inset 0 -3px #228d7d; }
+.task-list, .empty-panel { border: 1px solid @borders; border-radius: 8px; }
+.empty-panel { background-color: @theme_base_color; padding: 16px; }
+.empty-title { font-size: 14pt; font-weight: bold; }
 .step { font-weight: bold; }
 .step-done { font-weight: bold; color: @success_color; }
 .hint { color: alpha(@theme_fg_color, 0.77); font-size: 10pt; }
@@ -66,6 +67,8 @@ CSS = b"""
 .panel-padding { padding: 10px 12px; }
 .phase { padding: 4px 0; font-weight: bold; }
 .readiness { padding: 8px; background-color: @theme_bg_color; border-radius: 5px; }
+button.go:not(:disabled) { background-image: none; background-color: #126258; border-color: #11574e; color: white; text-shadow: none; }
+button.go:hover:not(:disabled) { background-color: #17786b; }
 button.go { font-weight: bold; padding: 8px 18px; }
 treeview.view { -GtkTreeView-vertical-separator: 9; }
 textview.log, textview.log text { background-color: #0d1117; color: #e6edf3; font-family: monospace; font-size: 10pt; }
@@ -83,26 +86,18 @@ def css_label(text: str, *classes: str, wrap: bool = False) -> Gtk.Label:
     return label
 
 
-def workspace_heading(number: str, title: str) -> Gtk.Box:
-    header = Gtk.Box(spacing=8)
+def workspace_heading(icon: str, title: str) -> Gtk.Box:
+    header = Gtk.Box(spacing=10)
     header.get_style_context().add_class("workspace-heading")
-    header.pack_start(css_label(number, "section-index"), False, False, 0)
+    mark = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+    mark.get_style_context().add_class("section-icon")
+    header.pack_start(mark, False, False, 0)
     header.pack_start(css_label(title, "section-title"), False, False, 0)
     return header
 
 
-def png_bytes(width: int, height: int, pixels: bytearray) -> bytes:
-    raw = b"".join(b"\x00" + bytes(pixels[y * width * 3:(y + 1) * width * 3]) for y in range(height))
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-
-
-def render_trajectory(points: list, width: int, height: int) -> bytes:
-    """Top-down (X-Z) trajectory as a PNG, drawn with the standard library only."""
+def render_trajectory(points: list, width: int, height: int) -> GdkPixbuf.Pixbuf:
+    """Render the X-Z trajectory directly into an RGB preview."""
     pixels = bytearray(bytes((13, 17, 23)) * (width * height))
 
     def put(x: int, y: int, color: tuple) -> None:
@@ -143,14 +138,8 @@ def render_trajectory(points: list, width: int, height: int) -> bytes:
             for oy in (-2, -1, 0, 1, 2):
                 if ox * ox + oy * oy <= 5:
                     put(x + ox, y + oy, color)
-    return png_bytes(width, height, pixels)
-
-
-def pixbuf_from_png(data: bytes) -> GdkPixbuf.Pixbuf:
-    loader = GdkPixbuf.PixbufLoader()
-    loader.write(data)
-    loader.close()
-    return loader.get_pixbuf()
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(pixels)), GdkPixbuf.Colorspace.RGB,
+                                           False, 8, width, height, width * 3)
 
 
 def format_duration(seconds: float) -> str:
@@ -222,35 +211,21 @@ class MapViewer:
         if pixbuf is None or (pixbuf.get_width(), pixbuf.get_height()) != (max(allocation.width, 320), self.height):
             self.render()
 
-    def load(self, path: Path) -> dict:
-        xyz, rgb, total = jobs.read_ply_points(path)
-        step = max(1, len(xyz) // jobs.VIEWER_MAX_POINTS)
-        self.points = xyz[::step]
-        self.colors = rgb[::step]
-        self.total = total
-        lo, hi = xyz.min(axis=0), xyz.max(axis=0)
-        self.span = np.maximum(hi - lo, 1e-9)
-        # Robust framing: a few runaway triangulations can sit millions of units
-        # out; fitting to min/max would shrink the real scene to invisibility.
-        qlo, qhi = np.percentile(xyz, [1.0, 99.0], axis=0)
-        self.center = jobs.dense_center(xyz, qlo, qhi)
-        self.fit_span = float(np.maximum(qhi - qlo, 1e-9).max())
-        self.outlier_ratio = float(np.mean((xyz < qlo).any(axis=1) | (xyz > qhi).any(axis=1)))
-        self.yaw, self.pitch = 0.7, 0.45
-        self.pan_x, self.pan_y = 0.0, 0.0
-        self.dist = self.fit_span * 1.7
-        self.render()
-        return self.info()
+    def set_cloud(self, cloud: jobs.CloudPreview) -> None:
+        self.points, self.colors, self.total = cloud.points, cloud.colors, cloud.total
+        self.initial_center = cloud.center
+        self.span, self.fit_span, self.outlier_ratio = cloud.span, cloud.fit_span, cloud.outlier_ratio
+        self.reset_view()
 
     def info(self) -> dict:
         return {"points_total": int(self.total), "points_shown": int(len(self.points)),
-                "span": [round(float(v), 3) for v in self.span],
+                "span": [round(float(v), 3) for v in self.span], "stats_scope": "displayed_points",
                 "center": [round(float(v), 3) for v in self.center],
                 "outlier_ratio": round(self.outlier_ratio, 4)}
 
     def describe(self) -> str:
         s = self.span
-        text = (f"顯示 {len(self.points)}／共 {self.total} 點　範圍 {s[0]:.1f}×{s[1]:.1f}×{s[2]:.1f}（地圖座標，非公尺）　"
+        text = (f"顯示 {len(self.points)}／共 {self.total} 點　預覽範圍 {s[0]:.1f}×{s[1]:.1f}×{s[2]:.1f}（地圖座標，非公尺）　"
                 f"旋轉中心 ({self.center[0]:.2f}, {self.center[1]:.2f}, {self.center[2]:.2f})")
         if self.outlier_ratio > 0.01:
             text += f"（{self.outlier_ratio:.1%} 遠點已自動縮放到主體，滾輪縮小可看全部）"
@@ -299,6 +274,7 @@ class MapViewer:
         self.image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3))
 
     def reset_view(self) -> None:
+        self.center = self.initial_center.copy()
         self.yaw, self.pitch = 0.7, 0.45
         self.pan_x, self.pan_y = 0.0, 0.0
         self.dist = float(self.fit_span * 1.7)
@@ -433,9 +409,8 @@ class MapViewerWindow(Gtk.Window):
     def update_label(self) -> None:
         self.label.set_text(self.viewer.describe())
 
-    def open_cloud(self, label: str, path: Path) -> None:
-        """Load `path` and bring the window forward; raises on unreadable files."""
-        self.viewer.load(path)
+    def open_cloud(self, label: str, cloud: jobs.CloudPreview) -> None:
+        self.viewer.set_cloud(cloud)
         self.set_title(f"3D 點雲檢視 — {label}")
         self.update_label()
         self.show_all()
@@ -444,7 +419,9 @@ class MapViewerWindow(Gtk.Window):
 class App(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title=TITLE)
-        self.set_default_size(1240, 820)
+        display = Gdk.Display.get_default()
+        area = (display.get_primary_monitor() or display.get_monitor(0)).get_workarea()
+        self.set_default_size(min(1240, area.width - 32), min(820, area.height - 60))
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -464,6 +441,10 @@ class App(Gtk.Window):
         self.readiness_source = 0
         self.submitting = False
         self.closing = False
+        self.job_cache = {}
+        self.cloud_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-preview")
+        self.cloud_future = None
+        self.cloud_preview = None
         self._build()
         jobs.mark_interrupted()
         self.connect("delete-event", self.on_close)
@@ -474,14 +455,28 @@ class App(Gtk.Window):
 
     # ------------------------------------------------------------------------------------------ layout
     def _build(self) -> None:
-        header = Gtk.HeaderBar(title=TITLE, subtitle="3D 地圖工作台", show_close_button=True)
+        header = Gtk.HeaderBar(title=TITLE, show_close_button=True)
+        header.set_custom_title(Gtk.Box())
+        header.get_style_context().add_class("workbench-header")
+        brand = Gtk.Box(spacing=10)
+        brand.pack_start(Gtk.Image.new_from_icon_name("mark-location-symbolic", Gtk.IconSize.LARGE_TOOLBAR), False, False, 0)
+        brand.pack_start(css_label("無人機地圖工作台", "section-title"), False, False, 0)
+        header.pack_start(brand)
+        diagnostics = Gtk.Button(label="系統診斷")
+        diagnostics.connect("clicked", self.open_diagnostics)
+        header.pack_end(diagnostics)
+        self.switch_pane = Gtk.Button(label="查看任務")
+        self.switch_pane.set_no_show_all(True)
+        self.switch_pane.connect("clicked", lambda _b: self.set_compact_page(not self.show_tasks))
+        header.pack_end(self.switch_pane)
         self.set_titlebar(header)
         root = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True, margin=12)
+        self.get_style_context().add_class("workbench")
         self.add(root)
 
         inputs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_end=8)
         inputs.set_size_request(355, -1)
-        inputs.pack_start(workspace_heading("01", "建立任務"), False, False, 0)
+        inputs.pack_start(workspace_heading("list-add-symbolic", "建立任務"), False, False, 0)
         inputs.pack_start(self._engine_bar(), False, False, 0)
         self.workflow = Gtk.Notebook()
         self.workflow.get_style_context().add_class("workflow")
@@ -494,28 +489,46 @@ class App(Gtk.Window):
             page.pack_end(actions, False, False, 0)
             self.workflow.append_page(page, Gtk.Label(label=title))
         inputs.pack_start(self.workflow, True, True, 0)
-        root.pack1(inputs, False, False)
-        root.pack2(self._right(), True, False)
-        root.set_position(392)
+        self.inputs, self.tasks = inputs, self._right()
+        root.pack1(inputs, False, True)
+        root.pack2(self.tasks, True, True)
+        root.set_position(394)
+        self.compact = False
+        self.show_tasks = False
+        root.connect("size-allocate", self.on_workspace_size)
         for widget, signal in ((self.name, "changed"), (self.out, "changed"),
                                (self.camera_confirm, "toggled"), (self.dense_check, "toggled"),
                                (self.map_dir, "changed"), (self.query, "changed")):
             widget.connect(signal, self.schedule_readiness)
+
+    def on_workspace_size(self, _root, allocation) -> None:
+        compact = allocation.width < 870
+        if compact != self.compact:
+            self.compact = compact
+            # Apply visibility after GtkPaned has finished allocating both children.
+            GLib.idle_add(self.set_compact_page, self.show_tasks)
+
+    def set_compact_page(self, tasks: bool) -> None:
+        self.show_tasks = tasks
+        self.switch_pane.set_label("建立任務" if tasks else "查看任務")
+        self.switch_pane.set_visible(self.compact)
+        self.inputs.set_visible(not self.compact or not tasks)
+        self.tasks.set_visible(not self.compact or tasks)
 
     def _engine_bar(self) -> Gtk.Widget:
         """A single engine switch for the whole window (both tabs share it)."""
         frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         frame.get_style_context().add_class("panel")
         frame.get_style_context().add_class("panel-padding")
-        frame.pack_start(css_label("處理引擎", "step"), False, False, 0)
         ready = [key for key in ("moge3", "original") if self.engines[key]["ready"]]
         if not ready:
-            hints = "\n".join(f"{self.engines[k]['label']}：{self.engines[k]['hint']}" for k in self.engines)
-            frame.pack_start(css_label("系統尚未安裝完成，請聯絡工程人員。\n" + hints, "warn", wrap=True), False, False, 0)
+            frame.pack_start(css_label("建圖工具尚未就緒", "step"), False, False, 0)
+            frame.pack_start(css_label("請開啟右上方的「系統診斷」，將結果交給安裝人員。", "hint", wrap=True), False, False, 0)
         elif len(ready) == 1:
-            frame.pack_start(css_label(self.engines[ready[0]]["label"], "hint", wrap=True), False, False, 0)
+            frame.pack_start(css_label("處理引擎 · " + self.engines[ready[0]]["label"], "hint", wrap=True), False, False, 0)
         else:
             choices = Gtk.Box(spacing=12)
+            choices.pack_start(css_label("處理引擎", "step"), False, False, 0)
             group = None
             for key in ready:
                 label = "原始版" if key == "original" else "MoGe-3"
@@ -544,7 +557,7 @@ class App(Gtk.Window):
     def _map_page(self) -> tuple[Gtk.Widget, Gtk.Widget]:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
         # --- step 1: videos ---
-        self.map_step1 = css_label("步驟 1／4：加入影片", "step")
+        self.map_step1 = css_label("1　加入建圖影片", "step")
         video_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.video_store = Gtk.ListStore(str)
         self.video_view = Gtk.TreeView(model=self.video_store, headers_visible=False)
@@ -557,7 +570,14 @@ class App(Gtk.Window):
         scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, hscrollbar_policy=Gtk.PolicyType.NEVER)
         scroll.set_size_request(-1, 80)
         scroll.add(self.video_view)
-        video_list.pack_start(scroll, False, False, 0)
+        drop_zone = Gtk.Overlay()
+        drop_zone.add(scroll)
+        self.drop_hint = css_label("拖曳影片或資料夾到這裡", "hint")
+        self.drop_hint.set_halign(Gtk.Align.CENTER)
+        self.drop_hint.set_valign(Gtk.Align.CENTER)
+        drop_zone.add_overlay(self.drop_hint)
+        drop_zone.set_overlay_pass_through(self.drop_hint, True)
+        video_list.pack_start(drop_zone, False, False, 0)
         row1 = Gtk.Box(spacing=6)
         self.add_folder_button = Gtk.Button(label="加入資料夾…")
         self.add_folder_button.set_tooltip_text("選一個放滿影片的資料夾（會自動找出裡面的影片檔）")
@@ -579,10 +599,19 @@ class App(Gtk.Window):
         row2.pack_start(clear_button, False, False, 0)
         selection = self.video_view.get_selection()
         remove_button.set_sensitive(False)
-        clear_button.set_sensitive(False)
         selection.connect("changed", lambda selected: remove_button.set_sensitive(selected.count_selected_rows() > 0))
+        row2.show_all()
+        row2.set_no_show_all(True)
+        row2.hide()
+
+        def update_video_actions(model, *_args):
+            filled = bool(len(model))
+            row2.set_visible(filled)
+            self.drop_hint.set_no_show_all(filled)
+            self.drop_hint.set_visible(not filled)
+
         for signal in ("row-inserted", "row-deleted"):
-            self.video_store.connect(signal, lambda model, *_: clear_button.set_sensitive(bool(len(model))))
+            self.video_store.connect(signal, update_video_actions)
             self.video_store.connect(signal, self.on_camera_batch_changed)
         video_list.pack_start(row2, False, False, 0)
         self.video_hint = css_label("", "hint", wrap=True)
@@ -595,7 +624,7 @@ class App(Gtk.Window):
         page.pack_start(self._camera_section(), False, False, 0)
 
         # --- step 3: settings ---
-        self.map_step2 = css_label("步驟 3／4：取名與輸出位置", "step")
+        self.map_step2 = css_label("3　命名並選擇儲存位置", "step")
         settings = Gtk.Grid(column_spacing=8, row_spacing=6)
         self.name = Gtk.Entry(text="site", hexpand=True, width_chars=12)
         self.name.set_tooltip_text("任務名稱：只能用英文、數字、底線；會變成輸出資料夾的名字")
@@ -615,7 +644,6 @@ class App(Gtk.Window):
         page.pack_start(self._step_frame(self.map_step2, settings_box), False, False, 0)
 
         # --- step 4: go ---
-        submit_heading = css_label("步驟 4／4：開始", "step")
         go = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.start_map_button = Gtk.Button(label="開始建圖")
         for style in ("go", "suggested-action"):
@@ -624,7 +652,7 @@ class App(Gtk.Window):
         self.map_readiness = css_label("", "notready", "readiness", wrap=True)
         go.pack_start(self.map_readiness, False, False, 0)
         go.pack_start(self.start_map_button, False, False, 0)
-        return page, self._step_frame(submit_heading, go)
+        return page, go
 
     def _camera_section(self) -> Gtk.Widget:
         self.calibration_pick = Gtk.ComboBoxText()
@@ -638,12 +666,12 @@ class App(Gtk.Window):
         self.camera_confirm = Gtk.CheckButton(label="同批影片使用同一相機、鏡頭與錄影模式")
         self.camera_confirm.get_child().set_line_wrap(True)
         self.camera_note = css_label("", "hint", wrap=True)
-        return self._step_frame(css_label("步驟 2／4：相機設定", "step"), row, self.camera_note, self.camera_confirm)
+        return self._step_frame(css_label("2　選擇相機設定", "step"), row, self.camera_note, self.camera_confirm)
 
     def _cruise_page(self) -> tuple[Gtk.Widget, Gtk.Widget]:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
         # --- step 1: map ---
-        self.cruise_step1 = css_label("步驟 1／3：選擇已建好的地圖", "step")
+        self.cruise_step1 = css_label("1　選擇已確認的地圖", "step")
         map_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.map_pick = Gtk.ComboBoxText()
         self.map_pick.get_cells()[0].set_property("ellipsize", Pango.EllipsizeMode.END)
@@ -665,7 +693,7 @@ class App(Gtk.Window):
         page.pack_start(self._step_frame(self.cruise_step1, map_box), False, False, 0)
 
         # --- step 2: query video ---
-        self.cruise_step2 = css_label("步驟 2／3：選擇巡航影片", "step")
+        self.cruise_step2 = css_label("2　選擇巡航影片", "step")
         query_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         row = Gtk.Box(spacing=6)
         self.query = Gtk.Entry(hexpand=True, placeholder_text="選擇或貼上影片路徑", width_chars=12)
@@ -676,7 +704,6 @@ class App(Gtk.Window):
         page.pack_start(self._step_frame(self.cruise_step2, query_box), False, False, 0)
 
         # --- step 3: go ---
-        submit_heading = css_label("步驟 3／3：開始", "step")
         go = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.route = Gtk.Entry(placeholder_text="航線名稱（選填）", width_chars=12)
         self.route.set_tooltip_text("留空使用影片檔名")
@@ -688,15 +715,16 @@ class App(Gtk.Window):
         self.cruise_readiness = css_label("", "notready", "readiness", wrap=True)
         go.pack_start(self.cruise_readiness, False, False, 0)
         go.pack_start(self.start_cruise_button, False, False, 0)
-        return page, self._step_frame(submit_heading, go)
+        return page, go
 
     def _right(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_start=8)
-        heading = workspace_heading("02", "任務中心")
+        heading = workspace_heading("view-list-symbolic", "任務中心")
         self.task_summary = css_label("尚無任務", "hint")
         heading.pack_end(self.task_summary, False, False, 0)
         box.pack_start(heading, False, False, 0)
         filters = Gtk.Box(spacing=8)
+        self.task_filters = filters
         self.job_search = Gtk.SearchEntry(placeholder_text="搜尋任務名稱或類型", hexpand=True)
         self.job_search.get_accessible().set_name("搜尋任務")
         self.job_search.connect("changed", self.on_job_filter)
@@ -708,6 +736,7 @@ class App(Gtk.Window):
         self.job_filter.get_accessible().set_name("依狀態篩選任務")
         self.job_filter.connect("changed", self.on_job_filter)
         filters.pack_start(self.job_filter, False, False, 0)
+        filters.show_all()
         box.pack_start(filters, False, False, 0)
 
         self.job_store = Gtk.ListStore(str, str, str, str, str)  # id, name, kind, status, created
@@ -726,16 +755,27 @@ class App(Gtk.Window):
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER, margin=12)
         self.empty_title = css_label("", "empty-title")
         self.empty_hint = css_label("", "hint", wrap=True)
+        self.empty_terrain = Gtk.Image.new_from_file(str(jobs.REPO / "gui/terrain-preview.png"))
+        self.empty_terrain.get_accessible().set_name("地形示意圖")
+        empty.set_halign(Gtk.Align.CENTER)
+        self.empty_title.set_xalign(0.5)
+        self.empty_hint.set_xalign(0.5)
+        self.empty_hint.set_justify(Gtk.Justification.CENTER)
+        empty.pack_start(self.empty_terrain, False, False, 0)
         empty.pack_start(self.empty_title, False, False, 0)
         empty.pack_start(self.empty_hint, False, False, 0)
+        self.empty_action = Gtk.Button(halign=Gtk.Align.CENTER, margin_top=8)
+        self.empty_action.connect("clicked", self.on_empty_action)
+        empty.pack_start(self.empty_action, False, False, 0)
         empty_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, height_request=132)
         empty_panel.get_style_context().add_class("empty-panel")
         empty_panel.pack_start(empty, True, True, 0)
         self.job_list_panel = Gtk.Stack()
+        self.job_list_panel.set_vhomogeneous(False)
         self.job_list_panel.add_named(scroll, "list")
         self.job_list_panel.add_named(empty_panel, "empty")
         self.job_list_panel.show_all()
-        box.pack_start(self.job_list_panel, False, False, 0)
+        box.pack_start(self.job_list_panel, False, True, 0)
 
         info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         info.get_style_context().add_class("panel")
@@ -770,6 +810,8 @@ class App(Gtk.Window):
             actions.pack_start(button, False, False, 0)
         actions.pack_end(self.delete_button, False, False, 0)
         info.pack_start(actions, False, False, 0)
+        info.show_all()
+        self.detail_info = info
         box.pack_start(info, False, False, 0)
 
         self.detail_tabs = Gtk.Notebook()
@@ -780,6 +822,8 @@ class App(Gtk.Window):
         self.detail_tabs.append_page(self.log_page, Gtk.Label(label="執行日誌"))
         self.detail_tabs.connect("switch-page", self.on_detail_tab_changed)
         self.detail_tabs.show_all()
+        for button in (self.stop_button, self.resume_button, self.delete_button):
+            button.set_no_show_all(True)
         box.pack_start(self.detail_tabs, True, True, 0)
         return box
 
@@ -1004,7 +1048,7 @@ class App(Gtk.Window):
         elif selected == str(jobs.BUILTIN_CAMERA_PROFILE):
             text = "沿用目前河濱資料的 ANAFI 標定。請確認是相同錄影模式；只支援等比例縮放。"
         elif selected:
-            text = "使用所選 JSON 的無畸變 PINHOLE 內參；請確認它對應這批影片的錄影模式。"
+            text = "已套用匯入的相機設定。請確認它適用於這批影片的錄影模式。"
         else:
             text = "選擇或匯入標定檔。不同相機、裁切或錄影模式請分批建圖。"
         self.camera_note.set_text(text)
@@ -1082,7 +1126,9 @@ class App(Gtk.Window):
         self.refresh_camera_choices(self.calibration_pick.get_active_id() or "")
         if hasattr(self, "engine_hint"):
             self.engine_hint.set_text("原始版：必須選擇相機標定" if original else "MoGe-3：可選相機標定或自動估算")
-        self.video_hint.set_text("可把本機影片或資料夾拖到上方清單" + ("；同批需同長寬比。" if original else "。"))
+        self.video_hint.set_text("同一批影片請使用相同的畫面比例。")
+        self.video_hint.set_no_show_all(not original)
+        self.video_hint.set_visible(original)
         self.map_pick_hint.set_text(("原始版：選含 run/ 的資料夾" if original else "MoGe-3 版：選含 localization/bundle 的資料夾")
                                     + "；巡航前需先在建圖結果按「確認地圖可用」")
         self.refresh_map_choices()
@@ -1153,7 +1199,7 @@ class App(Gtk.Window):
         self.readiness_source = 0
         request = self.map_request()
         count = len(request["videos"])
-        self.map_step1.set_text(f"步驟 1／4：加入影片（已選 {count} 項）")
+        self.map_step1.set_text(f"1　加入建圖影片（{count} 項）" if count else "1　加入建圖影片")
         context = self.map_step1.get_style_context()
         context.remove_class("step" if count else "step-done")
         context.add_class("step-done" if count else "step")
@@ -1170,6 +1216,46 @@ class App(Gtk.Window):
         return False
 
     # ------------------------------------------------------------------------------------------ actions
+    def open_diagnostics(self, _button) -> None:
+        dialog = Gtk.Dialog(title="系統診斷", transient_for=self, modal=True, destroy_with_parent=True)
+        dialog.set_default_size(min(self.get_size()[0], 640), 390)
+        copy = dialog.add_button("複製診斷結果", Gtk.ResponseType.APPLY)
+        copy.set_sensitive(False)
+        dialog.add_button("關閉", Gtk.ResponseType.CLOSE)
+        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        view.set_border_width(14)
+        buffer = view.get_buffer()
+        buffer.set_text("正在檢查桌面、影片工具與顯示卡…")
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(view)
+        dialog.get_content_area().pack_start(scroll, True, True, 0)
+        flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE
+        cancel = Gio.Cancellable()
+
+        def finished(proc, result):
+            try:
+                _, output, _ = proc.communicate_utf8_finish(result)
+            except GLib.Error as error:
+                if cancel.is_cancelled():
+                    return
+                output = str(error)
+            if not cancel.is_cancelled():
+                buffer.set_text(output.strip())
+                copy.set_sensitive(True)
+
+        try:
+            proc = Gio.Subprocess.new([sys.executable, str(jobs.REPO / "gui/diagnostics.py")], flags)
+            proc.communicate_utf8_async(None, cancel, finished)
+        except GLib.Error as error:
+            buffer.set_text(str(error))
+            copy.set_sensitive(True)
+        dialog.show_all()
+        while dialog.run() == Gtk.ResponseType.APPLY:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(buffer.get_text(*buffer.get_bounds(), False), -1)
+            copy.set_label("已複製")
+        cancel.cancel()
+        dialog.destroy()
+
     def error(self, message: str) -> None:
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
                                    buttons=Gtk.ButtonsType.OK, text=message)
@@ -1201,6 +1287,8 @@ class App(Gtk.Window):
             self.job_search.set_text("")
             self.job_filter.set_active_id("all")
         self.tick(preferred=job["id"] if job else None)
+        if job:
+            self.set_compact_page(True)
         if error is not None:
             self.error(error)
 
@@ -1296,32 +1384,62 @@ class App(Gtk.Window):
         self.open_path(Path(target))
 
     def view_result_cloud(self, label: str, path: Path) -> None:
-        """Double-clicked a point cloud row: inspect it in the 3D viewers."""
+        if path == self.viewer_path and self.cloud_preview is not None:
+            self.open_big_viewer()
+        else:
+            self.request_cloud(label, path, enlarge=True)
+
+    def clear_cloud(self) -> None:
+        if self.cloud_future is not None:
+            self.cloud_future.cancel()
+            self.cloud_future = None
+        self.viewer_path = None
+        self.cloud_preview = None
+        self.viewer_info = {}
+        self.viewer_source = ""
+        self.viewer_frame.hide()
+
+    def request_cloud(self, label: str, path: Path, *, enlarge: bool = False) -> None:
+        self.clear_cloud()
+        self.cloud_error.get_style_context().remove_class("warn")
+        self.cloud_error.get_style_context().add_class("hint")
+        self.cloud_error.set_text(f"正在讀取 {path.name}…")
+        self.cloud_error.show()
+        future = self.cloud_pool.submit(jobs.CloudPreview.read, path)
+        self.cloud_future = future
+        future.add_done_callback(lambda done: GLib.idle_add(self.finish_cloud, done, label, path, enlarge))
+
+    def finish_cloud(self, future, label: str, path: Path, enlarge: bool) -> bool:
+        if future is not self.cloud_future:
+            return False
+        self.cloud_future = None
         try:
-            self.viewer_info = self.viewer.load(path)
-        except (OSError, ValueError) as error:
-            self.viewer_label.set_text(f"3D 檢視載入失敗（{path.name}）：{error}")
-            return
+            cloud = future.result()
+        except Exception as error:
+            traceback.print_exc()
+            self.cloud_error.get_style_context().remove_class("hint")
+            self.cloud_error.get_style_context().add_class("warn")
+            self.cloud_error.set_text(f"無法顯示 {path.name}。{error}")
+            return False
+        self.cloud_preview = cloud
         self.viewer_source = f"{label}（{path.name}）"
         self.viewer_path = path
+        self.viewer.set_cloud(cloud)
+        self.viewer_info = self.viewer.info()
+        self.cloud_error.hide()
         self.viewer_frame.show()
-        self.update_viewer_label()
         self.refresh_approval_ui()
-        self.open_big_viewer()
+        if enlarge:
+            self.open_big_viewer()
+        return False
 
     def open_big_viewer(self) -> None:
-        """Show the current cloud in a big standalone window."""
-        path = getattr(self, "viewer_path", None)
-        if not path or not Path(path).is_file():
+        if self.cloud_preview is None:
             return
-        label = getattr(self, "viewer_source", "") or Path(path).name
         if self.big_viewer is None:
             self.big_viewer = MapViewerWindow()
             self.big_viewer.connect("destroy", self.on_big_viewer_closed)
-        try:
-            self.big_viewer.open_cloud(label, Path(path))
-        except (OSError, ValueError) as error:
-            self.error(f"大視窗載入失敗：{error}")
+        self.big_viewer.open_cloud(self.viewer_source, self.cloud_preview)
 
     def on_big_viewer_closed(self, _window) -> None:
         self.big_viewer = None
@@ -1342,6 +1460,8 @@ class App(Gtk.Window):
                 self.set_sensitive(False)
                 threading.Thread(target=self.stop_for_close, daemon=True).start()
             return True
+        self.clear_cloud()
+        self.cloud_pool.shutdown(wait=False, cancel_futures=True)
         jobs.release_gui_lock()
         Gtk.main_quit()
         return False
@@ -1420,6 +1540,15 @@ class App(Gtk.Window):
         name = f"{job.get('name', '')} {KIND_NAME.get(job['kind'], job['kind'])}".casefold()
         return all(term in name for term in self.job_search.get_text().casefold().split())
 
+    def on_empty_action(self, _button) -> None:
+        if self.job_listing:
+            self.job_filter.set_active_id("all")
+            self.job_search.set_text("")
+        else:
+            self.set_compact_page(False)
+            self.workflow.set_current_page(0)
+            self.add_files()
+
     def on_job_filter(self, _widget) -> None:
         if self.signature is not None:
             self.rebuild_job_list()
@@ -1448,17 +1577,27 @@ class App(Gtk.Window):
             if job["id"] == target:
                 selection.select_iter(row)
                 self.job_view.scroll_to_cell(self.job_store.get_path(row))
+        self.task_filters.set_no_show_all(not self.job_listing)
+        self.task_filters.set_visible(bool(self.job_listing))
         if not rows:
+            self.empty_action.set_label("清除篩選" if self.job_listing else "加入建圖影片…")
+            self.empty_terrain.set_no_show_all(bool(self.job_listing))
+            self.empty_terrain.set_visible(not self.job_listing)
             self.empty_title.set_text("找不到符合條件的任務" if self.job_listing else "還沒有任務")
             self.empty_hint.set_text("試試其他關鍵字，或切換到「所有狀態」。" if self.job_listing
-                                     else "從左側建立建圖或巡航定位任務，進度會顯示在這裡。")
+                                     else "在「建立任務」加入影片並開始建圖，這裡就會顯示進度。")
         self.job_list_panel.set_visible_child_name("list" if rows else "empty")
+        self.job_list_panel.set_vexpand(not rows)
+        for detail in (self.detail_info, self.detail_tabs):
+            detail.set_no_show_all(not rows)
+            detail.set_visible(bool(rows))
 
     def tick(self, preferred: str | None = None) -> bool:
-        listing = jobs.list_jobs()
+        listing = jobs.list_jobs(self.job_cache)
         signature = tuple((j["id"], j["status"], j.get("stop_requested", False)) for j in listing)
         self.job_listing = {job["id"]: job for job in listing}
-        if self.signature != signature or preferred is not None:
+        refresh = self.signature != signature or preferred is not None
+        if refresh:
             self.signature = signature
             self.rebuild_job_list(preferred)
             if not (self.submitting or self.closing):
@@ -1469,7 +1608,9 @@ class App(Gtk.Window):
             self.refresh_map_choices()
             self.schedule_readiness()
         if self.selected:
-            self.update_detail(self.job_listing[self.selected])
+            job = self.job_listing[self.selected]
+            if refresh or job["status"] not in FINAL or not self.log_complete:
+                self.update_detail(job)
         return True
 
     def update_stage(self, job: dict) -> None:
@@ -1569,8 +1710,10 @@ class App(Gtk.Window):
         if status not in FINAL or first_final_view:
             self.update_stage(job)
         self.stop_button.set_label("取消排隊" if status == "queued" else "停止任務")
+        self.stop_button.set_visible(status in ("queued", "running"))
         self.stop_button.set_sensitive(status in ("queued", "running") and not stopping)
         resumable = status in ("failed", "stopped", "interrupted")
+        self.resume_button.set_visible(resumable)
         self.resume_button.set_sensitive(resumable and not self.submitting)
         if resumable and job["kind"] == "map" and job["engine"] == "original":
             marks = {"skip": "可能跳過", "reuse": "待校驗", "redo": "預計重算"}
@@ -1580,6 +1723,7 @@ class App(Gtk.Window):
         else:
             self.resume_button.set_tooltip_text("用原設定重新執行")
         self.delete_button.set_sensitive(status in FINAL)
+        self.delete_button.set_visible(status in FINAL)
         self.open_button.set_sensitive(bool(path) and Path(path).exists())
         self.update_log(job)
         if first_final_view:
@@ -1620,21 +1764,9 @@ class App(Gtk.Window):
         """Show the 3D inspection + approval bar for a finished map job."""
         self.approved_dir = job.get("result_dir") if job["status"] == "done" else None
         self.approved_engine = job["engine"] if self.approved_dir else ""
-        self.viewer_path = None
-        self.viewer_info = {}
-        self.viewer_source = ""
-        self.viewer_frame.hide()
+        self.clear_cloud()
         if self.approved_dir and (ply := jobs.map_pointcloud(job)) is not None:
-            try:
-                self.viewer_info = self.viewer.load(ply)
-            except (OSError, ValueError) as error:
-                self.cloud_error.set_text(f"無法載入定位用地圖（{ply.name}）：{error}")
-                self.cloud_error.show()
-            else:
-                self.viewer_path = ply
-                self.viewer_source = f"定位用地圖（{ply.name}）"
-                self.viewer_frame.show()
-                self.update_viewer_label()
+            self.request_cloud("定位用地圖", ply)
         self.refresh_approval_ui()
 
     def refresh_approval_ui(self) -> None:
@@ -1692,6 +1824,7 @@ class App(Gtk.Window):
         if engine != self.engine:
             self.radios[engine].set_active(True)
         self.map_dir.set_text(path)
+        self.set_compact_page(False)
         self.workflow.set_current_page(1)
         self.query.grab_focus()
 
@@ -1729,8 +1862,7 @@ class App(Gtk.Window):
         if job is None or job["kind"] != "map":
             self.approved_dir = None
             self.approved_engine = ""
-            self.viewer_path = None
-            self.viewer_frame.hide()
+            self.clear_cloud()
         if job is None:
             self.result_hint.set_text("成果會在任務結束後顯示。")
             self.result_stack.set_visible_child_name("hint")
@@ -1831,7 +1963,7 @@ class App(Gtk.Window):
         if width == self.plot_width:
             return
         self.plot_width = width
-        self.plot_image.set_from_pixbuf(pixbuf_from_png(render_trajectory(self.plot_points, width, 230)))
+        self.plot_image.set_from_pixbuf(render_trajectory(self.plot_points, width, 230))
 
 
 def main() -> None:

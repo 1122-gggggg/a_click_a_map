@@ -154,6 +154,35 @@ def test_read_ply_points_binary_and_ascii(tmp_path: Path) -> None:
         assert abs(xyz[4, 0] - 12.0) < 1e-6 and rgb.dtype.name == "uint8"
 
 
+@pytest.mark.parametrize("binary", [True, False])
+def test_preview_samples_endpoints_and_accepts_crlf(tmp_path, binary):
+    path = tmp_path / "preview.ply"
+    _write_ply(path, binary, n=21)
+    header, body = path.read_bytes().split(b"end_header\n")
+    path.write_bytes(header.replace(b"\n", b"\r\n") + b"end_header\r\n" + body)
+    xyz, rgb, total = jobs.read_ply_points(path, max_points=4)
+    assert total == 21 and len(rgb) == len(xyz) == 4
+    assert xyz[0, 0] == 0 and xyz[-1, 0] == 60
+    path.write_bytes(path.read_bytes()[:-50])
+    with pytest.raises(ValueError):
+        jobs.read_ply_points(path, max_points=4)
+
+
+def test_poll_reuses_only_unchanged_job_records(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "JOBS", tmp_path)
+    folder = tmp_path / "job1"
+    folder.mkdir()
+    job = {"id": "job1", "status": "queued"}
+    jobs.write_job(job)
+    cache = {}
+    first, = jobs.list_jobs(cache)
+    assert jobs.list_jobs(cache)[0] is first
+    jobs.write_job(dict(job, status="running"))
+    assert jobs.list_jobs(cache)[0]["status"] == "running"
+    (folder / "job.json").unlink()
+    assert not jobs.list_jobs(cache) and not cache
+
+
 def test_build_map_original_skips_pack(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(jobs, "JOBS", tmp_path / "jobs")
     _video(tmp_path / "v", "a.mp4")

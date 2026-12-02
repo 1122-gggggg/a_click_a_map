@@ -53,56 +53,98 @@ def dense_center(xyz, lo, hi):
     return xyz[valid][flat[valid] == best].mean(axis=0)
 
 
-def read_ply_points(path: Path) -> tuple:
-    """Read an RGB point cloud PLY (ascii or binary_little_endian) as (xyz, rgb, total)."""
-    with open(path, "rb") as stream:
-        header = []
-        while True:
-            line = stream.readline().decode("ascii", errors="replace").strip()
-            header.append(line)
-            if line == "end_header":
+def read_ply_points(path: Path, *, max_points: int | None = None) -> tuple:
+    """Read PLY vertices, optionally taking a bounded, evenly spaced preview."""
+    kinds = {"char": "i1", "uchar": "u1", "short": "i2", "ushort": "u2",
+             "int": "i4", "uint": "u4", "float": "f4", "double": "f8"}
+    with path.open("rb") as stream:
+        count, element, fmt = 0, "", ""
+        props = []
+        for _ in range(200):
+            line = stream.readline(8192)
+            if not line:
+                raise ValueError("點雲檔頭不完整")
+            parts = line.decode("ascii", errors="replace").split()
+            if parts == ["end_header"]:
                 break
-            if len(header) > 200:
-                raise ValueError("PLY header too long")
-    count, props, current = 0, [], None
-    for line in header:
-        parts = line.split()
-        if not parts:
-            continue
-        if parts[0] == "format":
-            pass
-        elif parts[0] == "element":
-            current = parts[1]
-            if current == "vertex":
-                count, props = int(parts[2]), []
-        elif parts[0] == "property" and current == "vertex":
-            props.append((parts[1], parts[2]))
-    if count <= 0 or not props:
-        raise ValueError("PLY has no vertices")
-    names = [name for _, name in props]
-    if "x" not in names or "y" not in names or "z" not in names:
-        raise ValueError("PLY vertices lack x/y/z")
-    rgb_names = ("red", "green", "blue") if "red" in names else (("r", "g", "b") if "r" in names else ())
-    kind_to_dtype = {"char": "i1", "uchar": "u1", "short": "i2", "ushort": "u2",
-                     "int": "i4", "uint": "u4", "float": "f4", "double": "f8"}
-    is_ascii = "format ascii 1.0" in header
-    if not is_ascii:
-        dtype = [(name, kind_to_dtype[kind]) for kind, name in props]
-        with open(path, "rb") as stream:
-            offset = sum(len((line + "\n").encode("ascii", errors="replace")) for line in header)
-            raw = np.fromfile(stream, dtype=dtype, count=count, offset=offset)
-        xyz = np.column_stack([raw["x"].astype(np.float64), raw["y"].astype(np.float64),
-                               raw["z"].astype(np.float64)])
-        rgb = (np.column_stack([np.asarray(raw[n]).astype(np.uint8) for n in rgb_names])
-               if rgb_names else np.full_like(xyz, 160, dtype=np.uint8))
-    else:
-        rows = np.genfromtxt(str(path), dtype=[(n, kind_to_dtype[k]) for k, n in props],
-                             skip_header=len(header), max_rows=count)
-        xyz = np.column_stack([rows["x"].astype(np.float64), rows["y"].astype(np.float64),
-                               rows["z"].astype(np.float64)])
-        rgb = (np.column_stack([np.asarray(rows[n]).astype(np.uint8) for n in rgb_names])
-               if rgb_names else np.full_like(xyz, 160, dtype=np.uint8))
+            if len(parts) == 3 and parts[0] == "format":
+                fmt = parts[1]
+            if len(parts) == 3 and parts[0] == "element":
+                element = parts[1]
+                if element == "vertex":
+                    count = int(parts[2])
+                elif not count and int(parts[2]):
+                    raise ValueError("不支援在頂點之前包含其他資料的 PLY")
+            if parts[:1] == ["property"] and element == "vertex":
+                if len(parts) != 3 or parts[1] not in kinds:
+                    raise ValueError("不支援的點雲欄位")
+                props.append((parts[2], kinds[parts[1]]))
+        else:
+            raise ValueError("點雲檔頭過長")
+        names = {name for name, _ in props}
+        if count < 1 or not {"x", "y", "z"} <= names:
+            raise ValueError("沒有可顯示的三維頂點")
+        if max_points is not None and max_points <= 0:
+            raise ValueError("max_points must be positive")
+        indices = (np.linspace(0, count - 1, max_points, dtype=np.int64)
+                   if max_points and count > max_points else None)
+        dtype = np.dtype(props)
+        if fmt == "ascii":
+            # Parse only the sampled rows. Still consume every declared vertex
+            # so a truncated file cannot be presented as a complete map.
+            def sample_lines():
+                wanted = iter(indices) if indices is not None else None
+                take = next(wanted, None) if wanted is not None else None
+                for i in range(count):
+                    line = stream.readline()
+                    while line and not line.strip():
+                        line = stream.readline()
+                    if not line:
+                        raise ValueError("點雲檔案不完整")
+                    if wanted is None or i == take:
+                        yield line
+                        if wanted is not None:
+                            take = next(wanted, None)
+
+            raw = np.atleast_1d(np.loadtxt(sample_lines(), dtype=dtype))
+        elif fmt in ("binary_little_endian", "binary_big_endian"):
+            dtype = dtype.newbyteorder("<" if fmt == "binary_little_endian" else ">")
+            offset = stream.tell()
+            if os.fstat(stream.fileno()).st_size - offset < count * dtype.itemsize:
+                raise ValueError("點雲檔案不完整")
+            if indices is None:
+                raw = np.fromfile(stream, dtype=dtype, count=count)
+            else:
+                raw = np.memmap(stream, mode="r", dtype=dtype, offset=offset, shape=(count,))[indices]
+        else:
+            raise ValueError("不支援的 PLY 格式")
+    xyz = np.column_stack([raw[k] for k in ("x", "y", "z")]).astype(np.float64, copy=False)
+    if not np.isfinite(xyz).all():
+        raise ValueError("點雲含有無效座標")
+    rgb_names = next((keys for keys in (("red", "green", "blue"), ("r", "g", "b"))
+                      if names.issuperset(keys)), None)
+    rgb = (np.column_stack([raw[k] for k in rgb_names]).astype(np.uint8, copy=False)
+           if rgb_names else np.full(xyz.shape, 160, dtype=np.uint8))
     return xyz, rgb, count
+
+
+@dataclass
+class CloudPreview:
+    points: np.ndarray
+    colors: np.ndarray
+    total: int
+    center: np.ndarray
+    span: np.ndarray
+    fit_span: float
+    outlier_ratio: float
+
+    @classmethod
+    def read(cls, path: Path) -> CloudPreview:
+        xyz, rgb, total = read_ply_points(path, max_points=VIEWER_MAX_POINTS)
+        lo, hi = np.percentile(xyz, [1.0, 99.0], axis=0)
+        return cls(xyz, rgb, total, dense_center(xyz, lo, hi), np.ptp(xyz, axis=0),
+                   float(np.maximum(hi - lo, 1e-9).max()),
+                   float(np.mean(((xyz < lo) | (xyz > hi)).any(axis=1))))
 
 
 GUI_LOCK = JOBS.parent / "gui.lock"
@@ -416,14 +458,28 @@ def write_job(job: dict) -> None:
     tmp.replace(path)
 
 
-def list_jobs() -> list[dict]:
-    jobs = []
-    for path in sorted(JOBS.glob("*/job.json"), reverse=True) if JOBS.exists() else []:
+def list_jobs(cache: dict | None = None) -> list[dict]:
+    """The GUI can reuse unchanged records between polls. Writes use atomic replace."""
+    records = []
+    current = {}
+    for folder in sorted(JOBS.iterdir(), reverse=True) if JOBS.is_dir() else ():
+        path = folder / "job.json"
         try:
-            jobs.append(json.loads(path.read_text(encoding="utf-8")))
+            if cache is None:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                stat = path.stat()
+                stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                old = cache.get(path)
+                record = old[1] if old and old[0] == stamp else json.loads(path.read_text(encoding="utf-8"))
+                current[path] = (stamp, record)
+            records.append(record)
         except (OSError, ValueError):
             continue
-    return jobs
+    if cache is not None:
+        cache.clear()
+        cache.update(current)
+    return records
 
 
 def mark_interrupted() -> None:
