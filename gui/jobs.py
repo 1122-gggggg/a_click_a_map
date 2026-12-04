@@ -260,6 +260,14 @@ def reset_engine_python_cache() -> None:
 
 STAGES = (("screening", "篩選"), ("preprocessing", "前處理"), ("mapping", "建圖"),
           ("densification", "稠密化"), ("report", "報告"), ("packing", "打包"))
+STAGE_GUIDE = {
+    "screening": ("檢查影片品質", "檢查畫面清晰度、亮度與檔案是否可正常讀取"),
+    "preprocessing": ("擷取關鍵畫面", "自動從影片中挑出適合建圖的清晰畫面"),
+    "mapping": ("建立 3D 地圖", "比對多支影片的共同特徵，計算 3D 場景與相機位置"),
+    "densification": ("產生精細稠密模型", "補齊每個區域的 3D 細節，讓場景更完整"),
+    "report": ("產生品質報告", "檢查各影片是否連通、統計成功對齊的畫面比例"),
+    "packing": ("整理交付檔案", "打包結果檔案以供巡航定位或搬移使用"),
+}
 _TQDM = re.compile(r"(\d+)%\|[^\r\n]*? (\d+)/(\d+) \[([0-9:.]+)<([0-9:.]+)")
 _STAGE_MARK = re.compile(r"\[([0-4])/4\]")
 _DENSE_MARK = re.compile(r"===\s*densification", re.IGNORECASE)
@@ -368,7 +376,7 @@ def parse_mapping_phase(text: str, now: float | None = None) -> dict:
     refine = f"{refines[-1][0]}/{refines[-1][1]}" if refines else None
     rnd = f"{rounds[-1][0]}/{rounds[-1][1]}" if rounds else None
     if last in ("ba", "round", "ceres") and refine:
-        phase = f"全域優化 {refine} · BA 第 {rnd} 輪運算中" if rnd else f"全域優化 {refine} · BA 運算中"
+        phase = f"全域優化 {refine} · 精細校正（BA）第 {rnd} 輪運算中" if rnd else f"全域優化 {refine} · 精細校正（BA）運算中"
         out = dict(blank, phase=phase, in_ba=True, round=rnd)
         starts = [(m.start(), _log_epoch(*m.groups()[:6])) for m in _ROUND_TS.finditer(text)]
         dones = [(m.start(), _log_epoch(*m.groups()[:6])) for m in _CERES_TS.finditer(text)]
@@ -397,27 +405,27 @@ def parse_mapping_phase(text: str, now: float | None = None) -> dict:
                 out["rate_per_s"] = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0])
             if total and out["rate_per_s"]:
                 out["remaining_s"] = max(0.0, (total - out["done"]) / out["rate_per_s"])
-        where = f"（看到第 {out['done']}／{total} 張）" if out["done"] and total else ""
+        where = f"（第 {out['done']}／{total} 張）" if out["done"] and total else ""
         if not where:
             imgs = _TRI_IMG.findall(text)
-            where = f"（看到第 {imgs[-1]} 張）" if imgs else ""
-        base = f"全域優化 {refine} · 重三角測量＋全域平差" if refine else "重三角測量＋全域平差中"
+            where = f"（第 {imgs[-1]} 張）" if imgs else ""
+        base = f"全域優化 {refine} · 重建 3D 點與整體校正" if refine else "重建 3D 點與整體校正中"
         return dict(out, phase=base + where)
     if last == "tri":
-        return dict(blank, phase=f"全域優化 {refine} · 三角測量" if refine else "三角測量中")
+        return dict(blank, phase=f"全域優化 {refine} · 計算 3D 空間點" if refine else "計算 3D 空間點中")
     if last == "refine":
         return dict(blank, phase=f"全域優化 {refine} 開始" if refine else "全域優化中")
     if last == "prof":
         return dict(blank, phase=f"全域優化 {refine} 本輪完成" if refine else "本輪優化完成")
     if last == "tracks":
         m = _TRACKS_DONE.findall(text)[-1]
-        return dict(blank, phase=f"軌跡建立完成（{m[0]} 條／{m[1]} 觀測），進全域優化")
+        return dict(blank, phase=f"影像軌跡完成（共 {m[0]} 條），即將進入全域優化")
     if last == "concat":
-        return dict(blank, phase="串接軌跡中（這條 100% 之後還有 BA，別被騙）")
+        return dict(blank, phase="串接影像軌跡中（完成後將自動進入精細校正，畫面短暫停住屬正常現象）")
     if last == "corr":
-        return dict(blank, phase="建立對應中")
+        return dict(blank, phase="比對影像特徵對應中")
     if last == "dict":
-        return dict(blank, phase="建立點字典中")
+        return dict(blank, phase="建立影像特徵索引中")
     return blank
 
 
@@ -560,6 +568,31 @@ def stage_selection(videos: list[Path], dest: Path) -> Path:
             shutil.copy2(video, target)  # cross-device fallback
     return dest
 
+def _scan_dir_videos(directory: Path, max_depth: int = 3) -> list[Path]:
+    """Find videos directly in `directory`; if none, search immediate subfolders."""
+    direct = sorted(p for p in directory.iterdir() if p.suffix.lower() in VIDEO_EXT and p.is_file())
+    if direct:
+        return direct
+    nested: list[Path] = []
+    queue: deque[tuple[Path, int]] = deque([(directory, 0)])
+    while queue:
+        current, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            if child.is_file() and child.suffix.lower() in VIDEO_EXT:
+                nested.append(child)
+            elif child.is_dir() and not child.is_symlink():
+                queue.append((child, depth + 1))
+    return nested
+
+
 def expand_videos(entries: list[str]) -> list[Path]:
     found: list[Path] = []
     for entry in entries:
@@ -567,7 +600,7 @@ def expand_videos(entries: list[str]) -> list[Path]:
         if not path.exists():
             raise ValueError(f"路徑不存在: {entry}")
         if path.is_dir():
-            found += sorted(p for p in path.iterdir() if p.suffix.lower() in VIDEO_EXT and p.is_file())
+            found += _scan_dir_videos(path)
         else:
             found.append(path)
     if not found:
@@ -1354,3 +1387,484 @@ def cruise_result(job: dict) -> dict | None:
             points.append(last_pose)
     return {"frames": frame_count, "coverage": summary.get("pose_coverage"),
             "status_counts": summary.get("status_counts", {}), "points": points, "dir": str(folder)}
+
+
+# ------------------------------------------------------------------------------------------------ UX helpers
+def ui_prefs_path() -> Path:
+    return camera_profiles_dir().parent / "ui_prefs.json"
+
+
+def load_ui_prefs() -> dict:
+    try:
+        data = json.loads(ui_prefs_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_ui_prefs(updates: dict) -> None:
+    current = load_ui_prefs()
+    current.update({k: v for k, v in updates.items() if v is not None})
+    path = ui_prefs_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def camera_profile_summary(path: Path) -> str:
+    """Friendly label for an imported camera JSON (shows resolution when valid)."""
+    try:
+        data = load_calibration(path)
+        return f"{path.stem}（{data['image_width']}×{data['image_height']}）"
+    except (OSError, ValueError):
+        return path.stem
+
+
+def disk_free_gib(path_raw: str) -> float | None:
+    """Free disk space in GiB at the nearest existing ancestor of `path_raw`."""
+    raw = (path_raw or "").strip()
+    if not raw:
+        return None
+    try:
+        cand = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    while not cand.exists() and cand.parent != cand:
+        cand = cand.parent
+    try:
+        return shutil.disk_usage(cand).free / (2 ** 30)
+    except OSError:
+        return None
+
+
+def name_normalization_warning(raw_name: str, engine: str) -> str | None:
+    """Explain when an entered name will be adjusted or collapsed to a fallback folder."""
+    raw = (raw_name or "").strip()
+    if not raw:
+        return None
+    actual = _map_name(raw, engine)
+    if engine == "original":
+        if actual == "site" and raw.lower() != "site":
+            return "原始版只支援英文與數字資料夾名稱，目前名稱會變成「site」。建議改用英文（例如 wulai_01）或按「自動命名」。"
+        if actual != raw:
+            return f"資料夾名稱將自動調整為「{actual}」（僅保留英文、數字、底線與連字號）。"
+    elif actual != raw:
+        return f"資料夾名稱將自動調整為「{actual}」。"
+    return None
+
+
+def _active_targets() -> set[Path]:
+    with _QUEUE_CHANGED:
+        targets = {item.target for item in _waiting if item.target is not None}
+        if _active is not None and _active.target is not None:
+            targets.add(_active.target)
+    return targets
+
+
+def suggest_map_name(
+    out_raw: str,
+    engine: str,
+    videos: list[str] | None = None,
+    preferred: str = "",
+) -> str:
+    """Pick a clean, non-colliding task name for the output directory."""
+    seed = (preferred or "").strip()
+    if not seed and videos:
+        first = Path(videos[0]).expanduser()
+        seed = first.name if first.is_dir() else first.stem
+    base = _map_name(seed, engine) if seed else ""
+    if not base or (base == "site" and seed.lower() != "site"):
+        base = f"map_{time.strftime('%Y%m%d')}"
+    elif re.search(r"_\d{1,3}$", base):
+        base = re.sub(r"_\d{1,3}$", "", base) or base
+    out_dir = Path(out_raw or REPO / "acam_out").expanduser()
+    busy = _active_targets()
+
+    def available(cand: str) -> bool:
+        try:
+            dest = (out_dir / cand).resolve()
+        except OSError:
+            return False
+        if dest in busy:
+            return False
+        if map_output_status(str(out_dir), cand) is not None:
+            return False
+        return not dest.exists()
+
+    if available(base):
+        return base
+    for index in range(2, 1000):
+        cand = f"{base}_{index}"
+        if available(cand):
+            return cand
+    return f"{base}_{int(time.time()) % 10000}"
+
+
+def _probe_video_meta(path: Path) -> dict:
+    size = 0
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {"name": path.name, "path": str(path), "size": 0,
+                "width": None, "height": None, "duration": None, "fps": None, "unreadable": True}
+    if size == 0:
+        return {"name": path.name, "path": str(path), "size": 0,
+                "width": None, "height": None, "duration": None, "fps": None, "unreadable": True}
+    if not shutil.which("ffprobe"):
+        return {"name": path.name, "path": str(path), "size": size,
+                "width": None, "height": None, "duration": None, "fps": None, "unreadable": False}
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height,avg_frame_rate:format=duration",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=8,
+        )
+        if proc.returncode != 0:
+            return {"name": path.name, "path": str(path), "size": size,
+                    "width": None, "height": None, "duration": None, "fps": None, "unreadable": True}
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        if not streams:
+            return {"name": path.name, "path": str(path), "size": size,
+                    "width": None, "height": None, "duration": None, "fps": None, "unreadable": True}
+        stream = streams[0]
+        width = int(stream["width"]) if stream.get("width") else None
+        height = int(stream["height"]) if stream.get("height") else None
+        num, _, den = str(stream.get("avg_frame_rate", "0/1")).partition("/")
+        fps = (float(num) / float(den)) if float(den or 0) else None
+        dur_raw = (data.get("format") or {}).get("duration")
+        duration = float(dur_raw) if dur_raw not in (None, "", "N/A") else None
+        return {"name": path.name, "path": str(path), "size": size,
+                "width": width, "height": height, "duration": duration, "fps": fps,
+                "unreadable": not (width and height)}
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return {"name": path.name, "path": str(path), "size": size,
+                "width": None, "height": None, "duration": None, "fps": None, "unreadable": False}
+
+
+def inspect_videos(entries: list[str]) -> dict:
+    """Inspect added video files/folders for size, duration, resolution and readability."""
+    paths = expand_videos(entries)
+    items = [_probe_video_meta(path) for path in paths]
+    resolutions = sorted({(item["width"], item["height"]) for item in items if item["width"] and item["height"]})
+    durations = [item["duration"] for item in items if item["duration"] is not None]
+    return {
+        "count": len(items),
+        "total_bytes": sum(item["size"] for item in items),
+        "total_duration": sum(durations) if len(durations) == len(items) and items else (sum(durations) if durations else None),
+        "resolutions": resolutions,
+        "videos": items,
+        "unreadable": [item["name"] for item in items if item["unreadable"]],
+    }
+
+
+def check_video_camera_compatibility(inspection: dict | None, intrinsics_path: str | None) -> list[dict]:
+    """Return friendly pre-flight warnings comparing videos against the chosen camera profile."""
+    if not inspection or not inspection.get("count"):
+        return []
+    warnings: list[dict] = []
+    unreadable = inspection.get("unreadable") or []
+    if unreadable:
+        shown = "、".join(unreadable[:3]) + (f" 等 {len(unreadable)} 部" if len(unreadable) > 3 else "")
+        warnings.append({"level": "error", "message": f"無法讀取影片：{shown}。請確認檔案完整且可正常播放。"})
+    resolutions = inspection.get("resolutions") or []
+    if len(resolutions) > 1:
+        res_text = "、".join(f"{w}×{h}" for w, h in resolutions)
+        warnings.append({"level": "warn",
+                         "message": f"這批影片包含多種解析度（{res_text}），請確認為同相機同視角拍攝，否則建議分批建圖。"})
+    total_dur = inspection.get("total_duration")
+    if total_dur is not None and total_dur < 5.0:
+        warnings.append({"level": "warn", "message": f"影片總長度只有 {total_dur:.1f} 秒，畫面可能太少，不易建成完整地圖。"})
+    if intrinsics_path and intrinsics_path != "auto":
+        try:
+            cal = load_calibration(Path(intrinsics_path).expanduser())
+            cw, ch = int(cal["image_width"]), int(cal["image_height"])
+            bad = [v for v in inspection.get("videos", [])
+                   if v.get("width") and v.get("height") and v["width"] * ch != v["height"] * cw]
+            if bad:
+                sample = "、".join(f"{v['name']}（{v['width']}×{v['height']}）" for v in bad[:2])
+                if len(bad) > 2:
+                    sample += f" 等 {len(bad)} 部"
+                warnings.append({
+                    "level": "error",
+                    "message": f"畫面比例與所選相機設定（{cw}×{ch}）不符：{sample}。建圖可能會失敗，請改選對應相機設定或分批建圖。",
+                })
+        except (OSError, ValueError):
+            pass
+    return warnings
+
+
+def map_quality_summary(job: dict) -> dict | None:
+    """Build a plain-language health summary for a completed map job."""
+    if job.get("kind") != "map" or job.get("status") != "done":
+        return None
+    base = Path(job.get("result_dir", "")).expanduser()
+    if not base.is_dir():
+        return None
+    approx = uses_approximate_calibration(job)
+    has_dense = (base / "dense/dense.ply").is_file() or (base / "run/products/map/dense/dense.ply").is_file()
+    report_path = base / "map_report.json"
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report = None
+        if isinstance(report, dict) and report.get("images_total"):
+            reg = int(report.get("images_registered") or 0)
+            total = int(report.get("images_total") or 0)
+            ratio = reg / total if total else 0.0
+            connected = bool(report.get("connected", True))
+            comps = report.get("video_components") or []
+            pts = int(report.get("points3D") or 0)
+            excluded = 0
+            try:
+                excluded = len(json.loads((base / "acam/excluded.json").read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+            if not connected and len(comps) > 1:
+                level = "bad"
+                headline = f"地圖分成 {len(comps)} 個不相連區塊，不建議直接用於跨區巡航"
+            elif ratio < 0.7:
+                level = "warn"
+                headline = f"部分畫面未對齊（{reg}/{total} 張，{ratio * 100:.0f}%），請仔細檢查 3D 預覽"
+            elif approx:
+                level = "warn"
+                headline = "地圖已建成，但使用自動估算相機（正式巡航前請先試跑驗證）"
+            else:
+                level = "good"
+                headline = "地圖結構完整且各影片相連，檢查 3D 預覽無誤後即可確認使用"
+            parts = [f"對齊畫面 {reg}/{total} 張（{ratio * 100:.0f}%）"]
+            if pts:
+                parts.append(f"3D 特徵點 {pts:,} 個")
+            parts.append("各影片已接通" if connected else f"分成 {len(comps)} 個區塊")
+            if has_dense:
+                parts.append("含精細稠密模型")
+            if excluded:
+                parts.append(f"自動略過 {excluded} 部不良影片")
+            return {
+                "level": level, "headline": headline, "detail": " · ".join(parts),
+                "registered": reg, "total": total, "ratio": ratio, "points3d": pts,
+                "connected": connected, "components": len(comps), "has_dense": has_dense,
+                "approximate_calibration": approx,
+            }
+    # MoGe-3 receipt fallback
+    for receipt_rel in ("pipeline_receipt.json", "map/map_receipt.json"):
+        receipt_path = base / receipt_rel
+        if not receipt_path.is_file():
+            continue
+        try:
+            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            level = "warn" if approx else "good"
+            headline = ("地圖已建成（使用自動估算相機，正式巡航前請先用實測影片驗證）" if approx
+                        else "地圖已建成，請旋轉並放大下方 3D 預覽確認場景完整")
+            parts = ["MoGe-3 地圖完成"]
+            if has_dense:
+                parts.append("含精細稠密模型")
+            if (base / "localization/bundle/run_localize.py").is_file():
+                parts.append("已備妥巡航定位包")
+            return {
+                "level": level, "headline": headline, "detail": " · ".join(parts),
+                "registered": None, "total": None, "ratio": None, "points3d": None,
+                "connected": True, "components": 1, "has_dense": has_dense,
+                "approximate_calibration": approx,
+            }
+    return None
+
+
+def _last_error_line(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("$ ")]
+    for line in reversed(lines[-40:]):
+        low = line.lower()
+        if any(k in low for k in ("error", "fail", "exception", "cannot", "missing", "not enough",
+                                  "invalid", "oom", "killed", "無效", "失敗", "找不到", "不足")):
+            return line[:180]
+    return lines[-1][:180] if lines else ""
+
+
+def diagnose_failure(job: dict, log_tail: str | None = None) -> dict:
+    """Translate failed/stopped/interrupted job logs into plain-Chinese guidance."""
+    status = job.get("status", "")
+    kind = job.get("kind", "")
+    exit_code = job.get("exit_code")
+    error_text = job.get("error") or ""
+    if log_tail is None:
+        log_tail = read_log_tail(job["id"], size=60000)
+    engine_tail = ""
+    if kind == "map" and job.get("engine") == "original":
+        engine_tail, _ = read_engine_log_tail(job, size=40000)
+    combined = "\n".join(part for part in (error_text, log_tail, engine_tail) if part)
+    low = combined.lower()
+    snippet = _last_error_line(combined)
+
+    if status == "stopped":
+        return {
+            "title": "任務已手動停止",
+            "summary": "已完成的步驟會自動保留在硬碟中，之後隨時可以接著跑完。",
+            "steps": ["按上方「續跑」即可從上次儲存的進度接續執行，不需要全部重來。",
+                      "若不需要這筆紀錄，可按「刪除紀錄」（不會刪掉已建好的地圖檔案）。"],
+            "can_resume": True, "suggest_diagnostics": False, "snippet": "",
+        }
+    if status == "interrupted":
+        return {
+            "title": "上次程式關閉時任務尚未完成",
+            "summary": "系統在任務進行中關閉或重新啟動，因此將此筆紀錄標記為已中斷。",
+            "steps": ["按上方「續跑」即可接續未完成的進度。",
+                      "若上次是電腦休眠或當機導致中斷，建議先關閉其他大型程式再續跑。"],
+            "can_resume": True, "suggest_diagnostics": False, "snippet": "",
+        }
+
+    # Failure classification
+    if "cuda out of memory" in low or "cudaerrormemoryallocation" in low or "gpu out of memory" in low:
+        return {
+            "title": "顯示卡記憶體不足",
+            "summary": "顯示卡沒有足夠的空間同時處理這批畫面（可能同時開了其他佔用顯卡的程式，或影片量較大）。",
+            "steps": ["關閉其他遊戲、瀏覽器影片或 AI 程式後，按「續跑」重試。",
+                      "若仍發生同樣問題，請建立新任務：減少單次建圖影片數量，或取消勾選「產生精細稠密模型」。"],
+            "can_resume": True, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if ("not enough free disk" in low or "no space left on device" in low or "硬碟空間" in combined):
+        return {
+            "title": "硬碟剩餘空間不足",
+            "summary": "輸出資料夾所在的磁碟空間不夠存放建圖暫存與成果檔。",
+            "steps": ["清理硬碟空間（建議至少保留 20 GB 以上空位）後按「續跑」。",
+                      "或改選其他剩餘空間較充足的磁碟資料夾重新建圖。"],
+            "can_resume": True, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if ("ram available" in low or "std::bad_alloc" in low or "memoryerror" in low
+            or "oom=true" in low or "out of memory" in low or exit_code in (-9, 137)):
+        return {
+            "title": "電腦記憶體（RAM）不足",
+            "summary": "建圖需要較多系統記憶體，目前可用記憶體不足導致系統自動中止處理。",
+            "steps": ["關閉瀏覽器與其他不需要的軟體後，按「續跑」從上次進度接續。",
+                      "若仍不足，請將影片分成較小批次建圖（例如每次 3～5 支短片）。"],
+            "can_resume": True, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if "aspect ratio" in low or "aspect" in low and "mismatch" in low:
+        return {
+            "title": "影片畫面比例與相機設定不符",
+            "summary": "所選影片的寬高比例和指定的「相機設定」不一致（可能混到不同相機或裁切模式）。",
+            "steps": ["確認這批影片都是同一台相機、同一錄影模式拍攝。",
+                      "回到左側「建圖」改選正確的相機設定檔，或將不同相機拍的影片分開建圖。"],
+            "can_resume": False, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if "no video passed screening" in low or "every video looks unusable" in low:
+        return {
+            "title": "影片品質未通過自動篩選",
+            "summary": "系統檢查後發現這批影片過於模糊、太暗／過曝、畫面缺少地景特徵（例如全拍天空或水面）或無法讀取。",
+            "steps": ["先用播放器檢查影片是否畫面清晰、沒有損壞。",
+                      "汰換模糊、劇烈晃動或純拍天空／水面的片段後，再重新建立任務。"],
+            "can_resume": False, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if "camera calibration differs" in low or "invalid camera calibration" in low or "標定檔無效" in combined:
+        return {
+            "title": "相機設定檔不相容或格式有誤",
+            "summary": "同一個輸出名稱先前已存過不同的相機設定，或是匯入的相機設定檔格式不正確。",
+            "steps": ["若是換了新相機，請改用新的任務名稱重新建圖。",
+                      "若檔案格式錯誤，請向工程人員索取正確的相機設定檔（.json）。"],
+            "can_resume": False, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if kind == "map" and exit_code == 5:
+        return {
+            "title": "建圖完成但影片未完全接通",
+            "summary": "部分畫面沒有成功對齊，或不同支影片之間重疊畫面不足，導致地圖分成數塊。",
+            "steps": ["先打開已產出的 3D 預覽或報告查看哪些影片沒接上。",
+                      "建議補拍或挑選重疊區域更多的影片（讓前後段影片拍到相同地標），再重新建圖。"],
+            "can_resume": False, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if "gravity axis" in low or "horizontal enough" in low:
+        return {
+            "title": "無法自動對齊水平方向",
+            "summary": "匯出給其他電腦前系統會自動計算水平面，但這批影像的視角變化不足或雲台傾斜過大。",
+            "steps": ["確認拍攝時無人機雲台保持水平，且包含多角度移動畫面。",
+                      "若需協助，請按下方「複製報修資訊」交給工程人員評估。"],
+            "can_resume": False, "suggest_diagnostics": False, "snippet": snippet,
+        }
+    if ("not ready:" in low or "unapproved location" in low or "toolkit not set up" in low
+            or "mvsformer" in low or "edm_outdoor" in low or "no module named" in low
+            or "command not found" in low or exit_code == 3):
+        return {
+            "title": "系統環境或模型權重尚未就緒",
+            "summary": "這台電腦缺少建圖所需的元件、顯示卡驅動或模型權重檔。",
+            "steps": ["按右上角「系統檢查」→「複製診斷結果」。",
+                      "連同下方「複製報修資訊」一併交給工程人員處理。"],
+            "can_resume": False, "suggest_diagnostics": True, "snippet": snippet,
+        }
+    return {
+        "title": "任務執行時發生錯誤",
+        "summary": "處理過程遇到未預期的問題而中止，您可以先嘗試續跑，或將報修資訊交給工程人員。",
+        "steps": ["按上方「續跑」再試一次（已完成的進度不會重算）。",
+                  "若重試仍失敗，請按「複製報修資訊」貼給工程人員協助排查。"],
+        "can_resume": True, "suggest_diagnostics": True, "snippet": snippet,
+    }
+
+
+def resume_plan_friendly(job: dict) -> list[tuple[str, str]]:
+    """Human-friendly view of `resume_plan` without changing the tested `resume_plan` keys."""
+    labels = {
+        "前處理 keyframes": "擷取關鍵畫面",
+        "雙視角幾何快取": "畫面配對紀錄",
+        "特徵/配對快取": "影像特徵快取",
+        "SIFT 資料庫": "特徵索引資料",
+        "GlueMap 匹配＋BA": "3D 地圖運算",
+        "稠密點雲": "精細稠密模型",
+        "巡航定位": "巡航定位",
+    }
+    marks = {"skip": "已完成（直接跳過）", "reuse": "已有紀錄（可沿用）", "redo": "將重新計算"}
+    return [(labels.get(stage, stage), marks.get(action, action)) for stage, action in resume_plan(job)]
+
+
+def build_support_report(job: dict) -> str:
+    """One-click support summary a non-engineer can copy and send to IT/engineers."""
+    diag = diagnose_failure(job)
+    log_tail = read_log_tail(job["id"], size=12000)
+    tail_lines = log_tail.splitlines()[-60:]
+    lines = [
+        "=== 無人機地圖工作台 · 問題回報資訊 ===",
+        f"任務名稱：{job.get('name', '')}",
+        f"任務類型：{job.get('kind', '')} · 處理引擎：{job.get('engine', '')}",
+        f"目前狀態：{job.get('status', '')}" + (f"（結束碼 {job.get('exit_code')}）" if job.get("exit_code") is not None else ""),
+        f"輸出位置：{job.get('result_dir', '')}",
+        f"系統判斷：{diag['title']} — {diag['summary']}",
+    ]
+    if job.get("error"):
+        lines.append(f"錯誤摘要：{job['error']}")
+    lines.append("")
+    lines.append("--- 最近執行日誌（最後 60 行）---")
+    lines.extend(tail_lines or ["（無日誌內容）"])
+    return "\n".join(lines)
+
+
+def is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def wsl_open_command(path: Path) -> list[str] | None:
+    """On WSL2, build a Windows Explorer / default-app command so folders open natively in Windows."""
+    if not is_wsl() or not shutil.which("wslpath") or not shutil.which("explorer.exe"):
+        return None
+    try:
+        resolved = path.resolve()
+        proc = subprocess.run(["wslpath", "-w", str(resolved)], capture_output=True, text=True, timeout=5)
+        win_path = proc.stdout.strip()
+        if proc.returncode != 0 or not win_path:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if resolved.is_dir():
+        return ["explorer.exe", win_path]
+    if shutil.which("cmd.exe"):
+        return ["cmd.exe", "/c", "start", "", win_path]
+    return ["explorer.exe", f"/select,{win_path}"]

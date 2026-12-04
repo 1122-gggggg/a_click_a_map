@@ -39,9 +39,9 @@ $LOG" >/dev/null 2>&1 || true
 "$PY" -c "import sys; assert sys.version_info >= (3,10)" || fail "需要 Python 3.10 以上。請執行 ./gui.sh --diagnose。"
 "$PY" -c "import numpy, gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" \
   || fail "缺少桌面元件。Ubuntu 請安裝 python3-gi gir1.2-gtk-3.0 python3-numpy。"
-[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || fail "無法開啟圖形桌面。請在桌面環境啟動，或執行 ./gui.sh --diagnose。"
+[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || fail "無法開啟圖形桌面。請在圖形桌面環境啟動（Windows + WSL2 請確認已執行 wsl --update 啟用 WSLg），或執行 ./gui.sh --diagnose。"
 
 cd "$HERE"
 "$PY" "$HERE/gui/app.py" "$@"
 code=$?
-[ "$code" -eq 0 ] || fail "程式異常結束（代碼 $code）。請聯絡工程人員，並提供上面的日誌檔；或在終端機執行 ./gui.sh 查看即時錯誤訊息。"
+[ "$code" -eq 0 ] || fail "程式異常結束（代碼 $code）。請先執行系統診斷（./gui.sh --diagnose 或雙擊「系統診斷.cmd」），並把上方日誌檔交給工程人員。"
