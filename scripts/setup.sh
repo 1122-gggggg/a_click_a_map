@@ -76,7 +76,13 @@ mkdir -p "$TP/mvsformerpp/weights"
 [ -f "$TP/mvsformerpp/weights/config.json" ] || { [ -n "${ACAM_MVS_CONFIG:-}" ] && cp "$ACAM_MVS_CONFIG" "$TP/mvsformerpp/weights/config.json" || true; }
 
 if [ "$BUILD" = 1 ]; then
-  echo "building pygluemap (editable)"; (cd "$TP/gluemap" && CMAKE_PREFIX_PATH="${CONDA_PREFIX:-}" "$PY" -m pip install -e .)
+  # No build isolation: an isolated build pulls the newest pybind11, whose internals ABI differs
+  # from the pycolmap 4.0.4 / pyceres 2.6 wheels; pygluemap then imports but rejects every
+  # pycolmap object at bundle adjustment. Build against the env's pinned pybind11 instead.
+  echo "building pygluemap (editable, pybind11 3.0.3, no build isolation)"
+  "$PY" -m pip install "pybind11==3.0.3" "scikit-build-core==1.0.3" "pyceres==2.6"
+  (cd "$TP/gluemap" && CMAKE_PREFIX_PATH="${CONDA_PREFIX:-}" "$PY" -m pip install --no-deps --no-build-isolation -e .)
+  PYTHONPATH="$HERE:$TP/gluemap" "$PY" -m acam.engine_check
 fi
 
 if [ "$DOWNLOAD" = 1 ]; then

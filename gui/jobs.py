@@ -218,20 +218,32 @@ _ENGINE_PYTHON_CHECKED = False
 
 
 def _probe_engine_python(python: str) -> bool:
-    """True if this interpreter can run the mapping engine (torch + pycolmap + gluemap)."""
-    try:
-        result = subprocess.run(
-            [python, "-c", "import torch, pycolmap, gluemap; assert torch.cuda.is_available()"],
-            capture_output=True, timeout=90)
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    """True if this interpreter can run the mapping engine.
+
+    Same probe as `./run.sh doctor`: CUDA torch, pycolmap, and a patched pygluemap whose
+    pybind11 ABI matches pycolmap's (a mismatched build imports fine, then fails at BA).
+    """
+    from acam import engine_check, runner
+    from acam.config import load_paths
+
+    status = engine_check.probe(python, env=runner.engine_env(load_paths()), timeout=90)
+    if not status.ok:
+        logging.getLogger(__name__).warning("engine python %s rejected: %s", python, "; ".join(status.problems))
+    return status.ok
+
+
+def _configured_engine_python() -> str:
+    """`paths.python` from acam.toml (the engine install's own record), if any."""
+    from acam.config import _toml
+
+    value = _toml().get("paths", {}).get("python")
+    return str(Path(value).expanduser()) if value else ""
 
 
 def find_engine_python() -> str | None:
     """Pick an interpreter for engine commands, cached per GUI process.
 
-    Order: $ACAM_PYTHON (explicit choice wins) → MoGe-3 toolkit env →
+    Order: $ACAM_PYTHON (explicit choice wins) → acam.toml paths.python → MoGe-3 toolkit env →
     well-known conda-style envs → the GUI's own interpreter. Returns None
     when nothing on this machine can run the engine.
     """
@@ -241,6 +253,7 @@ def find_engine_python() -> str | None:
     home = Path.home()
     candidates = [
         os.environ.get("ACAM_PYTHON") or "",
+        _configured_engine_python(),
         str(toolkit() / "envs/gluemap/bin/python"),
         str(home / "micromamba/envs/gluemap/bin/python"),
         str(home / "miniconda3/envs/gluemap/bin/python"),

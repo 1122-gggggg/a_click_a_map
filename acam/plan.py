@@ -15,6 +15,7 @@ safety net.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -198,3 +199,19 @@ def eta_hours(keyframes: int, spkf: float = SECONDS_PER_KEYFRAME) -> float:
 
 def is_cuda_oom(log_tail: str) -> bool:
     return "CUDA out of memory" in log_tail or "cudaErrorMemoryAllocation" in log_tail
+
+
+_OOM_ALLOC = re.compile(r"Tried to allocate ([\d.]+) (GiB|MiB)")
+_OOM_HELD = re.compile(r"this process has ([\d.]+) (GiB|MiB) memory in use")
+
+
+def cuda_oom_need_mib(log_tail: str, margin_mib: int = 512) -> int | None:
+    """VRAM the failed process needed (held + requested + margin), from PyTorch's last OOM message."""
+
+    def mib(match: re.Match[str]) -> float:
+        return float(match.group(1)) * (1024 if match.group(2) == "GiB" else 1)
+
+    allocs, helds = list(_OOM_ALLOC.finditer(log_tail)), list(_OOM_HELD.finditer(log_tail))
+    if not allocs or not helds:
+        return None
+    return int(mib(helds[-1]) + mib(allocs[-1]) + margin_mib)
