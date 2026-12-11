@@ -15,9 +15,21 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
+#: Modules the engine imports lazily, deep inside a run (minutes in). `kornia.utils.grid`
+#: exists in the pinned kornia 0.8.2 but not in 0.8.3, where VGGSfM track refinement fails.
+RUNTIME_MODULES = ("kornia.utils.grid", "faiss", "h5py", "hydra", "omegaconf", "lightglue", "plyfile",
+                   "pytorch_lightning", "pytorch_metric_learning", "yacs", "loguru", "timm", "einops")
+
 PROBE = r"""
-import json
+import importlib, json
 out = {}
+missing = []
+for name in %r:
+    try:
+        importlib.import_module(name)
+    except Exception as error:
+        missing.append(f"{name} ({type(error).__name__})")
+out["missing"] = missing
 try:
     import torch
     out["torch"] = torch.__version__
@@ -48,7 +60,7 @@ try:
 except Exception as error:
     out["error"] = f"{type(error).__name__}: {error}"
 print("ACAM_PROBE " + json.dumps(out))
-"""
+""" % (RUNTIME_MODULES,)
 
 FIX_BUILD = ("rebuild it with `./scripts/setup.sh --build --no-checkpoints` "
              "(patched source, no build isolation, pybind11 matching pycolmap)")
@@ -89,6 +101,9 @@ def parse(stdout: str, stderr: str = "", returncode: int = 0) -> EngineStatus:
         if not facts.get("abi"):
             problems.append("pygluemap and pycolmap use different pybind11 ABIs "
                             f"({facts.get('abi_error', 'type mismatch')}); {FIX_BUILD}")
+    if facts.get("missing"):
+        problems.append(f"engine modules missing or incompatible: {', '.join(facts['missing'])}; "
+                        "install the pins in environment/freeze_pip_pinned.txt (e.g. kornia==0.8.2)")
     if facts.get("retrieval") is False:
         problems.append(f"GlueMap's retrieval model (SALAD) cannot load: {facts.get('retrieval_error', '?')}; "
                         "install `pytorch-lightning==2.6.1 pytorch-metric-learning==2.9.0` into the engine env")

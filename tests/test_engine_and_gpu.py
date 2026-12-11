@@ -165,3 +165,9 @@ def test_probe_rejects_an_env_that_cannot_load_the_retrieval_model() -> None:
                                       retrieval_error="ModuleNotFoundError: No module named 'pytorch_lightning'"))
     assert not status.ok and "pytorch_lightning" in status.problems[0] and "pytorch-lightning==2.6.1" in status.problems[0]
     assert engine_check.parse(_line(**GOOD, retrieval=True)).ok
+
+
+def test_probe_lists_missing_runtime_modules() -> None:
+    status = engine_check.parse(_line(**GOOD, missing=["kornia.utils.grid (ModuleNotFoundError)"]))
+    assert not status.ok and "kornia.utils.grid" in status.problems[0] and "kornia==0.8.2" in status.problems[0]
+    assert "kornia.utils.grid" in engine_check.PROBE  # the module list is baked into the probe source
