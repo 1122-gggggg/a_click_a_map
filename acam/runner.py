@@ -21,11 +21,15 @@ from pathlib import Path
 
 from . import plan
 from .config import GLUEMAP_CHECKPOINTS, REPO, Paths
-from .hw import GIB, read_meminfo, scope_available
+from .hw import GIB, format_gpu_processes, gpu, gpu_free_mib, gpu_processes, read_meminfo, scope_available
 
 PROGRESS = re.compile(r"(\d+%\|[^\r\n]*?\[[^\]\r\n]*\])")
 SAMPLE_SECONDS = 30
 HEARTBEAT_SECONDS = 120
+#: VRAM to ask for when an OOM message cannot be parsed (~12 GiB peak on 2000 keyframes, plus headroom).
+VRAM_NEED_MIB = 14 * 1024
+VRAM_WAIT_SECONDS = 30 * 60
+VRAM_POLL_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -77,8 +81,46 @@ def engine_env(paths: Paths) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = paths.engine_pythonpath() + os.pathsep + env.get("PYTHONPATH", "")
     env.setdefault("OMP_NUM_THREADS", "4")
+    # The OOM reports from shared-GPU runs show reserved-but-unallocated blocks; growable
+    # segments let PyTorch reuse that fragmented memory instead of failing.
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     env["PYTHONUNBUFFERED"] = "1"
     return env
+
+
+def wait_for_vram(need_mib: int, *, timeout: float = VRAM_WAIT_SECONDS, poll: float = VRAM_POLL_SECONDS,
+                  free_fn=gpu_free_mib, sleep=time.sleep, clock=time.monotonic) -> tuple[bool, int | None]:
+    """Block until `need_mib` of GPU memory is free: (freed, free MiB). Unreadable GPU counts as freed."""
+
+    deadline = clock() + timeout
+    while True:
+        free = free_fn()
+        if free is None or free >= need_mib:
+            return True, free
+        if clock() >= deadline:
+            return False, free
+        sleep(poll)
+
+
+def _gpu_oom_retry(text: str, log: Path) -> int | None:
+    """After a CUDA OOM: wait for enough free VRAM to retry, or raise if that cannot happen."""
+
+    need = plan.cuda_oom_need_mib(text) or VRAM_NEED_MIB
+    info = gpu()
+    total = int(info["memory_total_mib"]) if info else None
+    if total is not None and need > total:
+        raise RuntimeError(f"GPU out of memory: this corpus needs ~{need} MiB VRAM but the GPU has {total} MiB; "
+                           f"use fewer or shorter videos (or --max-keyframes). See {log}")
+    busy = gpu_processes()
+    print(f"  GPU out of memory; waiting up to {VRAM_WAIT_SECONDS // 60} min for {need} MiB VRAM to be free"
+          + (f" (in use by {format_gpu_processes(busy)})" if busy else ""), flush=True)
+    freed, free = wait_for_vram(need)
+    if not freed:
+        busy = gpu_processes()
+        raise RuntimeError(f"GPU out of memory: needs ~{need} MiB VRAM, still not free after "
+                           f"{VRAM_WAIT_SECONDS // 60} min" + (f"; in use by {format_gpu_processes(busy)}" if busy else "")
+                           + f". Close those programs and resume this run. See {log}")
+    return free
 
 
 def _cgroup_dir(pid: int) -> Path | None:
@@ -108,6 +150,7 @@ def run_logged(argv: list[str], *, env: dict[str, str], log: Path, trace: Path, 
         command = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
                    "-p", f"MemoryMax={mem_max}", "-p", f"MemorySwapMax={swap_max}", *argv]
     stats = {"peak_gib": 0.0, "oom_kills": 0.0}
+    start = log.stat().st_size if log.exists() else 0  # classify failures from this attempt's output only
     with log.open("ab") as stream:
         stream.write(f"\n=== {label}: {' '.join(command[:6])} ...\n".encode())
         stream.flush()
@@ -151,13 +194,15 @@ def run_logged(argv: list[str], *, env: dict[str, str], log: Path, trace: Path, 
         finally:
             stop.set()
             sampler.join(timeout=5)
-    return rc, tail(log), stats
+    return rc, tail(log, start=start), stats
 
 
-def tail(path: Path, size: int = 200_000) -> str:
+def tail(path: Path, size: int = 200_000, start: int = 0) -> str:
+    """The last `size` bytes of `path`, never reaching back before byte `start`."""
+
     with path.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
-        stream.seek(max(stream.tell() - size, 0))
+        stream.seek(max(stream.tell() - size, start, 0))
         return stream.read().decode("utf-8", errors="replace")
 
 
@@ -282,8 +327,13 @@ def run_map(paths: Paths, job: MapJob, *, tracks: int, scale: float = 1.0, max_a
         if rc == 0 and finished(job.run):
             return {"num_track_per_img": tracks, "attempts": history}
         if rc != 0 and plan.is_cuda_oom(text):  # lowering host-RAM settings does not fix this
-            raise RuntimeError(f"GPU out of memory (this pipeline peaked at ~12 GiB VRAM on 2000 keyframes); "
-                               f"need a larger GPU or a smaller corpus. See {log}")
+            if attempt == max_attempts:
+                raise RuntimeError(f"GPU out of memory after {attempt} attempt(s) "
+                                   f"(~12 GiB VRAM peak on 2000 keyframes). See {log}")
+            free = _gpu_oom_retry(text, log)
+            history[-1]["gpu_oom"] = True
+            print(f"  {free if free is not None else '?'} MiB VRAM free; resuming at num_track_per_img={tracks} (stage caches kept)", flush=True)
+            continue
         oom = plan.is_oom_exit(rc, text) or stats["oom_kills"] > 0
         lower = plan.reduce_tracks(tracks) if oom else None
         if lower is None or attempt == max_attempts:

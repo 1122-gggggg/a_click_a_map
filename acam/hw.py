@@ -43,6 +43,43 @@ def gpu() -> dict[str, object] | None:
     return {"name": name, "memory_total_mib": int(total), "memory_used_mib": int(used), "compute_cap": cap}
 
 
+def _smi(query: str) -> list[list[str]] | None:
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.check_output(["nvidia-smi", query, "--format=csv,noheader,nounits"], text=True, timeout=20)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return [[part.strip() for part in line.split(",")] for line in out.splitlines() if line.strip()]
+
+
+def gpu_free_mib(rows: list[list[str]] | None = None) -> int | None:
+    """Free memory on GPU 0 right now, or None without a readable GPU."""
+
+    rows = rows if rows is not None else _smi("--query-gpu=memory.free")
+    try:
+        return int(rows[0][0]) if rows else None
+    except (ValueError, IndexError):
+        return None
+
+
+def gpu_processes(rows: list[list[str]] | None = None) -> list[tuple[int, str, int]]:
+    """(pid, process name, used MiB) of the compute processes holding GPU memory, largest first."""
+
+    rows = rows if rows is not None else _smi("--query-compute-apps=pid,process_name,used_memory")
+    procs: list[tuple[int, str, int]] = []
+    for row in rows or ():
+        try:
+            procs.append((int(row[0]), Path(row[1]).name, int(row[2])))
+        except (ValueError, IndexError):
+            continue
+    return sorted(procs, key=lambda p: -p[2])
+
+
+def format_gpu_processes(procs: list[tuple[int, str, int]], limit: int = 4) -> str:
+    return ", ".join(f"{name} (pid {pid}, {mib} MiB)" for pid, name, mib in procs[:limit])
+
+
 def free_bytes(path: Path) -> int:
     probe = path
     while not probe.exists() and probe != probe.parent:
