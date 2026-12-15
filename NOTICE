@@ -15,3 +15,10 @@ MoGe-3 entry point (run_moge3.sh, moge3/):
 - moge3/portable_pipeline/ is original code of this repository (MIT).
 - Weights (Pi3, VGGSfM, Doppelgangers++, MegaLoc, MoGe-3, EDM, MVSFormer++) are downloaded or supplied by the user and are
   subject to their own licenses; check them before redistributing a bundle that contains weights.
+
+Native ACAM desktop (quickmap/):
+- The source distribution uses the packages locked in quickmap/uv.lock. Binary
+  builds also contain the Python runtime, Tcl/Tk, NumPy, OpenCV, pycolmap,
+  psutil and their runtime dependencies. See the included license files and
+  package metadata in the application directory. No learned model weights or
+  user-supplied images are included in the desktop application.

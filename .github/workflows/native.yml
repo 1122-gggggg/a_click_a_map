@@ -1,0 +1,44 @@
+name: Native desktop
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install locked desktop dependencies
+        run: |
+          python -m pip install uv
+          uv sync --project quickmap --locked --python 3.11
+      - name: Check video decoding, matching, geometry and calibration
+        run: uv run --project quickmap --locked python -m pytest -q quickmap/test_native.py
+      - name: Build desktop application
+        run: uv run --project quickmap --locked python quickmap/package.py
+      - name: Check Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath ".\dist\ACAM\ACAM.exe" -ArgumentList '--self-test' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "ACAM check failed ($($process.ExitCode))" }
+      - name: Check Linux application and preserve executable mode
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a ./dist/ACAM/ACAM --self-test
+          tar -czf dist/ACAM-linux-x64.tar.gz -C dist ACAM
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ACAM-${{ runner.os }}-x64
+          path: ${{ runner.os == 'Windows' && 'dist/ACAM/' || 'dist/ACAM-linux-x64.tar.gz' }}
+          if-no-files-found: error

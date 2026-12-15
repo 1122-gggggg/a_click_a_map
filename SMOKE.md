@@ -49,3 +49,27 @@ Also verified separately: the 11 real Wulai videos all screen OK; the engine ref
 staged corpus uses hard links (copies only if `--out` is on another filesystem). A first version used symlinks and
 failed on that rule; fixed. Not verified: the post-preprocess re-extraction loop (`rescale_after_preprocess`,
 `weak_sources` exclusion) end to end; both have unit tests only.
+
+## Native desktop and DIRECT hand-off (2026-12-15)
+
+On Ubuntu 24.04, three full-length 16:9 videos (1080p and 1512p, about 402 seconds in total)
+were processed together with independent automatic calibration. The native builder used
+eight CPU workers and up to 6,400 features per frame. No GPU or learned weights were
+used for the build. Earlier trials with a 3,200-feature budget also completed, including
+a run through the desktop button under Xvfb.
+
+- 356/356 reference images registered in two independent areas (238 and 118 views).
+  The first two overlapping flights shared 5,332 triangulated landmarks. The other flight
+  lacked reliable cross-links and was kept separate. Reprojection errors averaged 0.47
+  and 0.43 pixels. The ZIP contained 64,813 localization landmarks and took 265 seconds
+  to generate including checks. It contains no input video files.
+- Every eighth sample was excluded from matching and reconstruction. Native RootSIFT/PnP
+  accepted 51/51 of these samples. After copying only the ZIP to a clean checkout of
+  wulai-sfm-localization on the same host, the importer rebuilt both BoQ banks, measured
+  gravity and validated both sites. The production LiveMapEDMProvider on RTX 5090
+  accepted 49/51 independent single-frame attempts on those same withheld timestamps.
+- Additionally, two other recordings were sampled every eight seconds starting at zero.
+  Both areas were queried separately. The first video had 10/25 and 6/25 accepted poses,
+  with disjoint timestamps. The second had 0/31 and 21/31. These are sample counts for
+  separate searches, without continuous tracking. They do not measure absolute position
+  error or establish uninterrupted coverage. No flight commands were involved.
