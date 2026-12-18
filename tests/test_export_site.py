@@ -199,3 +199,21 @@ def test_failed_export_does_not_leave_a_partial_delivery(tmp_path: Path, zip_out
     assert site.is_file() if zip_output else (site / "site_profile.json").is_file()
     with pytest.raises(FileExistsError, match="already exists"):
         export.export_site(valid, out, **ids)
+
+
+def test_write_map_ply_filters_extreme_outliers(tmp_path: Path) -> None:
+    rng = np.random.default_rng(3)
+    inliers = rng.uniform(-5.0, 5.0, (40, 3))
+    outlier = np.array([[25000.0, 0.0, 0.0]])
+    points_xyz = np.vstack([inliers, outlier])
+    points_rgb = np.full((len(points_xyz), 3), 180, dtype=np.uint8)
+    centres = rng.uniform(-20.0, 20.0, (20, 3))
+    ply_path = tmp_path / "map.ply"
+
+    export.write_map_ply(points_xyz, points_rgb, ply_path, camera_centres=centres)
+
+    header, body = ply_path.read_bytes().split(b"end_header\n", 1)
+    assert b"element vertex 40\n" in header
+    coords = np.frombuffer(body, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+                                        ("r", "u1"), ("g", "u1"), ("b", "u1")])
+    assert float(np.max(np.abs(coords["x"]))) < 20.0

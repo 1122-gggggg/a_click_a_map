@@ -146,11 +146,28 @@ def query_camera_from_model_K(K: np.ndarray, width: int, height: int) -> dict:
             "params": [fx, fy, cx, cy]}
 
 
-def write_map_ply(points_xyz: np.ndarray, points_rgb: np.ndarray, path: Path,
-                  target_points: int = MAP_PLY_TARGET_POINTS) -> None:
+def write_map_ply(
+    points_xyz: np.ndarray,
+    points_rgb: np.ndarray,
+    path: Path,
+    target_points: int = MAP_PLY_TARGET_POINTS,
+    *,
+    camera_centres: np.ndarray | None = None,
+) -> None:
     """Deterministic stride sample of the sparse cloud, binary little-endian PLY."""
-    order = np.lexsort((points_xyz[:, 2], points_xyz[:, 1], points_xyz[:, 0]))
-    xyz, rgb = points_xyz[order], points_rgb[order]
+    finite = np.isfinite(points_xyz).all(axis=1)
+    xyz = points_xyz[finite]
+    rgb = points_rgb[finite]
+    if len(xyz) and camera_centres is not None and len(camera_centres) >= 2:
+        center = np.median(camera_centres, axis=0)
+        cam_r95 = float(np.percentile(np.linalg.norm(camera_centres - center, axis=1), 95))
+        max_r = max(8.0 * cam_r95, 50.0)
+        inbounds = np.linalg.norm(xyz - center, axis=1) <= max_r
+        if int(np.count_nonzero(inbounds)) > 0:
+            xyz = xyz[inbounds]
+            rgb = rgb[inbounds]
+    order = np.lexsort((xyz[:, 2], xyz[:, 1], xyz[:, 0]))
+    xyz, rgb = xyz[order], rgb[order]
     stride = max(1, int(math.ceil(len(xyz) / max(1, target_points))))
     xyz, rgb = xyz[::stride], rgb[::stride]
     record = struct.Struct("<fffBBB")
@@ -354,7 +371,7 @@ def _write_site(run: Path, site: Path, *, site_id: str, display_name: str, relea
     points_xyz = np.array([p.xyz for p in reconstruction.points3D.values()])
     points_rgb = np.array([p.color for p in reconstruction.points3D.values()], dtype=np.uint8)
     map_ply = site / "map/map.ply"
-    write_map_ply(points_xyz, points_rgb, map_ply)
+    write_map_ply(points_xyz, points_rgb, map_ply, camera_centres=centres)
     # Optional dense display cloud (not consumed by reloc, for the UI only).
     dense_src = run / "products/map/dense/dense.ply"
     dense_dst = site / "map/map_dense.ply"

@@ -6,9 +6,3 @@ __pycache__/
 .pytest_cache/
 .hypothesis/
 acam_gui/
-
-# Native desktop build output
-/build/
-/dist/
-/ACAM.spec
-/quickmap/.venv/
