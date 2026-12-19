@@ -41,7 +41,22 @@ HISTORICAL_EXPERIMENT_CONFIG_SCHEMA = "RIVER_HISTORICAL_EDM_UPDATE_CONFIG_V1"
 B0_IMMUTABILITY_SCHEMA = "RIVER_B0_IMMUTABILITY_RECEIPT_V1"
 RUNTIME_RECEIPT_SCHEMA = "RIVER_HISTORICAL_RUNTIME_RECEIPT_V1"
 
-AUDITED_TORCH_SITE_PACKAGES = Path("/home/cihcilab/.local/lib/python3.12/site-packages")
+def engine_site_packages() -> Path:
+    """The site-packages tree that provides torch to this interpreter, found without importing it.
+
+    A plain conda env, a venv layered on one (`--system-site-packages`) and a user-site install
+    keep torch in different trees; `sys.prefix` alone only matches the first. Callers that need a
+    stricter audit pass an explicit tree (see deployment_localizer).
+    """
+
+    spec = importlib.util.find_spec("torch")
+    if spec is not None and spec.origin:
+        return Path(spec.origin).resolve().parents[1]
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    return Path(sys.prefix) / "lib" / version / "site-packages"
+
+
+AUDITED_TORCH_SITE_PACKAGES = engine_site_packages()
 
 
 class HistoricalExperimentError(RuntimeError):

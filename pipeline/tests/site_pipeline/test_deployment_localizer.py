@@ -313,3 +313,15 @@ def test_build_localization_payload_uses_query_status() -> None:
     assert payload["reference_bank"] == "sideview"
     assert payload["in_intersection"] is True
     assert payload["result"]["loo_mode"] == "none"
+
+
+def test_default_audited_site_packages_is_where_torch_resolves() -> None:
+    import importlib.util
+
+    spec = importlib.util.find_spec("torch")
+    if spec is None:
+        import pytest
+
+        pytest.skip("torch is not installed in this interpreter")
+    expected = Path(spec.origin).resolve().parents[1]
+    assert _resolve_audited_site_packages(None) == expected

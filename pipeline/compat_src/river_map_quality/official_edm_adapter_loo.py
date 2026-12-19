@@ -33,7 +33,7 @@ from river_map_quality.colmap_binary import (
 from river_map_quality.edm_loo import rank_reference_indices, spatial_cap_indices
 from river_map_quality.exclusion import loo_exclusion_indices, parse_reference_name
 from river_map_quality.loo_metrics import compute_loo_metrics
-from river_map_quality.historical_experiment import activate_audited_torch
+from river_map_quality.historical_experiment import activate_audited_torch, engine_site_packages
 from river_map_quality.official_edm_adapter import (
     ADAPTER_EVIDENCE_SCOPE,
     OFFICIAL_EDM_ADAPTER_LINEAGE,
@@ -58,10 +58,7 @@ ADAPTER_LOCAL_SOURCE_FILES = (
     "provenance.py",
 )
 
-AUDITED_EDM_SITE_PACKAGES = Path(
-    "/media/cihcilab/新增磁碟區1/sfm_system/EDM定位測試/"
-    "env/edm_eval_py312/lib/python3.12/site-packages"
-)
+AUDITED_EDM_SITE_PACKAGES = engine_site_packages()  # was an absolute path on the author's disk
 AUDITED_SYSTEM_PYTHON_PACKAGES = Path("/usr/lib/python3/dist-packages")
 
 

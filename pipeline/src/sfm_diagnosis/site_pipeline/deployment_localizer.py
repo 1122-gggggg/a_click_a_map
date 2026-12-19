@@ -65,8 +65,12 @@ def _resolve_audited_site_packages(
 
     if explicit:
         path = Path(explicit).expanduser().resolve(strict=True)
+    elif prefix is None:  # the tree torch really comes from (conda env, layered venv or user site)
+        from river_map_quality.historical_experiment import engine_site_packages
+
+        path = engine_site_packages().resolve(strict=False)
     else:
-        runtime_prefix = Path(sys.prefix) if prefix is None else Path(prefix)
+        runtime_prefix = Path(prefix)
         path = (
             runtime_prefix
             / "lib"

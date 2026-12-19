@@ -11,15 +11,16 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, plan, runner
+from . import __version__, engine_check, plan, runner
 from .calibration import load_calibration
 from .config import REPO, Paths, load_paths
-from .hw import GIB, free_bytes, gpu, read_meminfo, scope_available
+from .hw import GIB, format_gpu_processes, free_bytes, gpu, gpu_free_mib, gpu_processes, read_meminfo, scope_available
 from .report import to_markdown
 from .videos import aspect_mismatches, find_videos, probe
 
 COMMANDS = {"map", "doctor", "pack", "localize", "setup", "export-site"}
 MIN_AVAILABLE_GIB = 10
+OPTIONAL_ROWS = ("memory cgroup", "gpu memory free")  # reported, never block a run
 
 
 def say(message: str) -> None:
@@ -37,16 +38,18 @@ def doctor(paths: Paths) -> list[tuple[str, bool, str]]:
     rows.append(("ram>=24GiB", mem.total >= 24 * GIB,
                  f"{mem.total / GIB:.1f} GiB total, {mem.available / GIB:.1f} available, swap {mem.swap_total / GIB:.1f}"))
     rows.append(("ffmpeg/ffprobe", bool(subprocess.run("command -v ffprobe ffmpeg", shell=True, capture_output=True).stdout), ""))
-    probe_code = ("import torch,pycolmap,sys;"
-                  "print(torch.__version__, torch.cuda.is_available(), pycolmap.__version__)")
-    result = subprocess.run([str(paths.python), "-c", probe_code], capture_output=True, text=True, env=runner.engine_env(paths))
-    ok = result.returncode == 0 and " True " in f" {result.stdout.strip()} "
-    rows.append(("engine python (torch+cuda, pycolmap)", ok, result.stdout.strip() or result.stderr.strip()[-200:]))
-    if ok:
-        gm = subprocess.run([str(paths.python), "-c", "import pygluemap,gluemap;print('ok')"], capture_output=True,
-                            text=True, env=runner.engine_env(paths))
-        rows.append(("gluemap + pygluemap import", gm.returncode == 0, gm.stdout.strip() or gm.stderr.strip()[-200:]))
+    status = engine_check.probe(str(paths.python), env=runner.engine_env(paths))
+    facts = status.facts
+    rows.append(("engine python (torch+cuda, pycolmap)", bool(facts.get("cuda")) and "pycolmap" in facts,
+                 status.summary()))
+    if "torch" in facts:
+        rows.append(("gluemap + pygluemap (patched build, pybind ABI)", status.ok,
+                     "ok" if status.ok else "; ".join(status.problems)))
     rows.append(("memory cgroup (systemd-run --user)", scope_available(), "optional: protects the host from OOM"))
+    if gpu_info:
+        busy = gpu_processes()
+        rows.append(("gpu memory free now", True, f"{gpu_free_mib() or 0} MiB free"
+                     + (f"; in use by {format_gpu_processes(busy)}" if busy else "") + " (informational)"))
     return rows
 
 
@@ -54,7 +57,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     rows = doctor(load_paths())
     for name, ok, detail in rows:
         say(f"  [{'ok' if ok else 'FAIL'}] {name}: {detail}")
-    blockers = [name for name, ok, _ in rows if not ok and not name.startswith("memory cgroup")]
+    blockers = [name for name, ok, _ in rows if not ok and not name.startswith(OPTIONAL_ROWS)]
     say("ready" if not blockers else f"not ready: {', '.join(blockers)}")
     return 0 if not blockers else 1
 
@@ -124,7 +127,7 @@ def cmd_map(args: argparse.Namespace) -> int:
     say(f"  calibration: supplied PINHOLE {calibration['image_width']}x{calibration['image_height']} ({intrinsics_src})")
     if not args.skip_checks:
         rows = doctor(paths)
-        blockers = [(n, d) for n, ok, d in rows if not ok and not n.startswith("memory cgroup")]
+        blockers = [(n, d) for n, ok, d in rows if not ok and not n.startswith(OPTIONAL_ROWS)]
         if blockers:
             for n, d in blockers:
                 say(f"  [FAIL] {n}: {d}")
@@ -133,6 +136,12 @@ def cmd_map(args: argparse.Namespace) -> int:
         g = gpu()
         if g and g["memory_total_mib"] < 16000:
             say(f"  WARNING: GPU has {g['memory_total_mib'] / 1024:.0f} GiB; the pipeline peaked at ~12 GiB VRAM on 2000 keyframes")
+        free_mib = gpu_free_mib()
+        if free_mib is not None and free_mib < runner.VRAM_NEED_MIB:
+            busy = gpu_processes()
+            say(f"  WARNING: only {free_mib} MiB GPU memory free (mapping needs ~{runner.VRAM_NEED_MIB} MiB)"
+                + (f"; in use by {format_gpu_processes(busy)}" if busy else "")
+                + ". Mapping waits for it to free up after a GPU out-of-memory and then resumes.")
     if mem.available < MIN_AVAILABLE_GIB * GIB and not args.force:
         top = subprocess.run("ps -eo rss,comm --sort=-rss | head -6", shell=True, capture_output=True, text=True).stdout
         say(f"only {mem.available / GIB:.1f} GiB RAM available now (need >= {MIN_AVAILABLE_GIB}); close other programs or use --force.\n"

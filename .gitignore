@@ -1,4 +1,4 @@
-third_party/
+/third_party
 acam_out/
 acam.toml
 __pycache__/
