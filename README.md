@@ -1,5 +1,15 @@
 # a_click_a_map（無人機自動建圖巡航系統）
 
+> **本 repo 已封存，不再更新。** 程式已併入
+> [wulai-sfm-localization](https://github.com/1122-gggggg/wulai-sfm-localization) 的
+> [`mapping/`](https://github.com/1122-gggggg/wulai-sfm-localization/tree/master/mapping) 子目錄（保留完整歷史）。
+> 建圖電腦只需取出該子目錄：
+>
+> ```bash
+> git clone --filter=blob:none --sparse https://github.com/1122-gggggg/wulai-sfm-localization
+> cd wulai-sfm-localization && git sparse-checkout set mapping && cd mapping
+> ```
+
 無人機影片 → 自動建成 3D 地圖 → 用新影片做巡航定位。全部在桌面視窗裡點一點完成，**不需要工程背景、不用打指令**。
 
 ## 先看這裡（操作人員四步驟）
